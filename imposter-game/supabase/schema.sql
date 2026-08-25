@@ -21,6 +21,11 @@ create table if not exists public.rooms (
 grant usage on schema public to anon, authenticated;
 grant select, insert, update, delete on public.rooms to anon, authenticated;
 
+-- Deliberately NOT granted to service_role. A browser app must send the anon
+-- key, so service_role should never be the role making these requests. If a 403
+-- names service_role in its hint, the fix is to correct the key the app ships
+-- (and rotate the leaked one) — not to widen this grant.
+
 
 -- ── 3. RLS with permissive policies ──────────────────────────────────────────
 -- Preferred over `disable row level security`: the Data API stays open to this

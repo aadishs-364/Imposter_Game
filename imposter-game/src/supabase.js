@@ -3,13 +3,35 @@ import { createClient } from '@supabase/supabase-js'
 const url = import.meta.env.VITE_SUPABASE_URL
 const key = import.meta.env.VITE_SUPABASE_ANON_KEY
 
+// Which Postgres role a key resolves to. Supabase keys come in two generations:
+// `sb_publishable_*` / `sb_secret_*`, and legacy JWTs carrying a `role` claim.
+function keyRole(k) {
+  if (!k) return null
+  if (k.startsWith('sb_secret_')) return 'service_role'
+  if (k.startsWith('sb_publishable_')) return 'anon'
+
+  const parts = k.split('.')
+  if (parts.length !== 3) return null
+  try {
+    const payload = atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'))
+    return JSON.parse(payload).role ?? null
+  } catch {
+    return null
+  }
+}
+
 // Missing env vars used to throw at import time, which blanks the whole app with
 // only a console trace. Surface it as a normal error instead so the UI still renders.
 export const configError = !url
   ? 'VITE_SUPABASE_URL is not set. Add it in Vercel → Settings → Environment Variables, then redeploy.'
   : !key
     ? 'VITE_SUPABASE_ANON_KEY is not set. Add it in Vercel → Settings → Environment Variables, then redeploy.'
-    : null
+    : keyRole(key) === 'service_role'
+      // Refuse to run rather than ship an admin key to every visitor. It bypasses
+      // RLS and grants full read/write on the database, and anything in this
+      // bundle is readable by anyone who opens the deployed site.
+      ? 'VITE_SUPABASE_ANON_KEY holds a service_role (secret) key. Never expose that in a browser app — rotate it in Supabase → Project Settings → API, then set this variable to the anon / publishable key and redeploy.'
+      : null
 
 if (configError) console.error('[supabase] ' + configError)
 
