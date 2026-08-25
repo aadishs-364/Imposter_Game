@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { fetchRoom, createRoom, updateRoom, deleteRoom, subscribeRoom } from "./supabase.js";
+import { fetchRoom, fetchRoomResult, createRoom, updateRoom, deleteRoom, subscribeRoom, describeError, configError } from "./supabase.js";
 
 // ─── Styles ─────────────────────────────────────────────────────────────────
 const CSS = `
@@ -264,6 +264,9 @@ export default function App() {
 
   useEffect(()=>{ return ()=>{ if(unsubRef.current) unsubRef.current(); }; },[]);
 
+  // Surface a missing/incorrect Supabase config instead of failing silently
+  useEffect(()=>{ if (configError) notify(configError); },[]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // ── Phase transition effects ───────────────────────────────────────────────
   useEffect(()=>{
     if (!room) return;
@@ -307,8 +310,8 @@ export default function App() {
     const code = genCode();
     const me   = { id:playerId, name:playerName.trim(), avatar:AVATARS[Math.floor(Math.random()*AVATARS.length)], alive:true };
     const state = { code, host:playerId, players:[me], phase:"lobby", log:["🚀 Room created. Share the code!"] };
-    const ok = await createRoom(code, state);
-    if (!ok) { notify("Failed to create room. Check your Supabase config."); setLoading(false); return; }
+    const { ok, error } = await createRoom(code, state);
+    if (!ok) { notify(error); setLoading(false); return; }
     setRoomCode(code);
     setRoom(state);
     subscribeToRoom(code);
@@ -322,8 +325,8 @@ export default function App() {
     if (!joinCode.trim())   { notify("Enter a room code!");     return; }
     const code = joinCode.trim().toUpperCase();
     setLoading(true);
-    const state = await fetchRoom(code);
-    if (!state)                { notify("Room not found!");           setLoading(false); return; }
+    const { state, error } = await fetchRoomResult(code);
+    if (!state) { notify(error?.code === "PGRST116" ? "Room not found!" : describeError(error)); setLoading(false); return; }
     if (state.phase !== "lobby"){ notify("Game already in progress!"); setLoading(false); return; }
     if (state.players.length>=10){ notify("Room is full!");            setLoading(false); return; }
 
