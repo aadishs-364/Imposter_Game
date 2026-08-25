@@ -111,13 +111,62 @@ export async function createRoom(code, state) {
 
   const { error } = await supabase
     .from('rooms')
-    .insert({ code, state })
+    .insert({ code, state: { ...state, rev: 0 } })
 
   if (error) {
     report('createRoom', error)
     return { ok: false, error: describeError(error) }
   }
   return { ok: true, error: null }
+}
+
+// Compare-and-swap update. The whole game lives in one jsonb column, so two
+// players acting at the same moment would otherwise overwrite each other — and
+// during a hint round everyone submits at once, so that is the common case, not
+// a rare one.
+//
+// `state.rev` is bumped on every write and the UPDATE only matches rows still
+// carrying the rev we read. A losing write changes no rows, so we re-read and
+// re-apply against the winner's state. `updater` gets a private copy and returns
+// the next state, or null to abort.
+export async function mutateRoom(code, updater, tries = 8) {
+  if (configError) return { ok: false, error: configError }
+
+  for (let attempt = 0; attempt < tries; attempt++) {
+    const { data, error } = await supabase
+      .from('rooms')
+      .select('state')
+      .eq('code', code)
+      .maybeSingle()
+
+    if (error) {
+      report('mutateRoom/read', error)
+      return { ok: false, error: describeError(error) }
+    }
+    if (!data) return { ok: false, error: 'Room not found.' }
+
+    const current = data.state
+    const rev = current.rev ?? 0
+    const next = updater(JSON.parse(JSON.stringify(current)))
+    if (!next) return { ok: true, state: current }
+    next.rev = rev + 1
+
+    const { data: rows, error: writeError } = await supabase
+      .from('rooms')
+      .update({ state: next })
+      .eq('code', code)
+      .eq('state->>rev', String(rev))
+      .select('state')
+
+    if (writeError) {
+      report('mutateRoom/write', writeError)
+      return { ok: false, error: describeError(writeError) }
+    }
+    if (rows && rows.length > 0) return { ok: true, state: rows[0].state }
+    // Zero rows: someone else wrote first. Loop and rebuild on their state.
+  }
+
+  return { ok: false, error: 'Room is busy — try that again.' }
 }
 
 export async function updateRoom(code, state) {
