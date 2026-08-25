@@ -129,10 +129,24 @@ export async function createRoom(code, state) {
 // carrying the rev we read. A losing write changes no rows, so we re-read and
 // re-apply against the winner's state. `updater` gets a private copy and returns
 // the next state, or null to abort.
-export async function mutateRoom(code, updater, tries = 8) {
+export async function mutateRoom(code, updater, timeoutMs = 20000) {
   if (configError) return { ok: false, error: configError }
 
-  for (let attempt = 0; attempt < tries; attempt++) {
+  // Bounded by a deadline rather than an attempt count. When N players submit
+  // together only one write can win per round trip, so the unluckiest player
+  // needs on the order of N retries — a fixed cap silently drops their move as
+  // soon as the room outgrows it.
+  const deadline = Date.now() + timeoutMs
+  for (let attempt = 0; ; attempt++) {
+    if (attempt > 0 && Date.now() >= deadline) break
+    // Back off with jitter after a lost race. Everyone submits at once at the
+    // end of a hint round, and in a full room a fixed retry loop would just
+    // reproduce the same pile-up on every pass.
+    if (attempt > 0) {
+      const wait = Math.min(500, 20 * attempt) + Math.random() * 120
+      await new Promise(resolve => setTimeout(resolve, wait))
+    }
+
     const { data, error } = await supabase
       .from('rooms')
       .select('state')
