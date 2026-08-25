@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { fetchRoom, fetchRoomResult, createRoom, updateRoom, deleteRoom, subscribeRoom, describeError, configError } from "./supabase.js";
+import {
+  fetchRoom, fetchRoomResult, createRoom, mutateRoom, deleteRoom,
+  subscribeRoom, describeError, configError,
+} from "./supabase.js";
 
 // ─── Styles ─────────────────────────────────────────────────────────────────
 const CSS = `
@@ -176,19 +179,83 @@ const CSS = `
     animation:spin .7s linear infinite; display:inline-block;
   }
   @keyframes spin { to{transform:rotate(360deg)} }
+  .word-card {
+    text-align:center; padding:28px 20px; border-radius:12px;
+    background:linear-gradient(160deg,rgba(59,130,246,.12),rgba(139,92,246,.10));
+    border:1px solid rgba(99,102,241,.35);
+  }
+  .word-card.impostor {
+    background:linear-gradient(160deg,rgba(239,68,68,.14),rgba(139,92,246,.10));
+    border-color:rgba(239,68,68,.4);
+  }
+  .word-label { font-size:.7rem; letter-spacing:.22em; color:var(--muted); margin-bottom:10px; }
+  .word-value {
+    font-family:Orbitron,monospace; font-weight:900; font-size:1.9rem;
+    letter-spacing:.06em; word-break:break-word; line-height:1.2;
+  }
+  .round-badge {
+    display:inline-block; padding:4px 12px; border-radius:999px; font-size:.7rem;
+    letter-spacing:.18em; background:rgba(99,102,241,.16);
+    border:1px solid rgba(99,102,241,.35); color:#A5B4FC;
+  }
+  .hint-row {
+    display:flex; gap:10px; align-items:baseline; padding:9px 0;
+    border-bottom:1px solid var(--border);
+  }
+  .hint-row:last-child { border-bottom:none; }
+  .hint-author { font-size:.78rem; color:var(--muted); flex:0 0 34%; }
+  .hint-text   { font-size:.95rem; font-weight:600; word-break:break-word; }
+  .hint-pending { color:var(--muted); font-style:italic; font-weight:400; }
+  .vote-option {
+    display:flex; align-items:center; gap:10px; width:100%; text-align:left;
+    padding:11px 13px; border-radius:9px; cursor:pointer;
+    background:var(--surface); border:1px solid var(--border); color:inherit;
+    font:inherit; transition:border-color .15s, background .15s;
+  }
+  .vote-option:hover:not(:disabled) { border-color:rgba(99,102,241,.5); }
+  .vote-option.selected { border-color:var(--blue); background:rgba(59,130,246,.12); }
+  .vote-option:disabled { opacity:.55; cursor:default; }
+  .vote-count { margin-left:auto; font-size:.75rem; color:var(--muted); }
+  .setting-row {
+    display:flex; align-items:center; justify-content:space-between; gap:12px;
+    padding:9px 0; font-size:.85rem;
+  }
+  .seg { display:flex; gap:6px; }
+  .seg button {
+    padding:5px 11px; border-radius:7px; font-size:.75rem; cursor:pointer;
+    background:var(--surface); border:1px solid var(--border); color:var(--muted); font:inherit;
+  }
+  .seg button.on { border-color:var(--blue); color:#fff; background:rgba(59,130,246,.16); }
+  .reveal-line { display:flex; gap:8px; align-items:center; padding:7px 0; font-size:.88rem; }
+  .tag-imp  { color:var(--red); font-weight:700; }
+  .tag-crew { color:var(--green); font-weight:700; }
 `;
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 const AVATARS = ["👨‍🚀","👩‍🚀","🧑‍🚀","👽","🤖","🛸","🐱‍🚀","🦾","🧬","🌌"];
-const TASKS   = [
-  "Fix wiring in Electrical","Swipe card in Admin","Empty garbage chute",
-  "Calibrate distributor","Clear asteroids","Submit scan in MedBay",
-  "Fuel engines","Chart course","Stabilize steering","Prime shields",
-  "Align telescope","Inspect samples","Download data","Fix lights",
+
+// Civilian word first, impostor's near-miss second. Close enough that the
+// impostor can bluff, far enough that a careless hint gives them away.
+const WORD_PAIRS = [
+  ["Coffee","Tea"], ["Pizza","Burger"], ["Beach","Desert"], ["Winter","Autumn"],
+  ["Guitar","Violin"], ["Doctor","Nurse"], ["Train","Bus"], ["Moon","Sun"],
+  ["Cricket","Baseball"], ["Chess","Checkers"], ["River","Lake"], ["Painting","Sketch"],
+  ["Wedding","Birthday"], ["Library","Bookstore"], ["Mountain","Hill"], ["Rain","Snow"],
+  ["Bicycle","Motorcycle"], ["Cinema","Theatre"], ["Dream","Memory"], ["Castle","Palace"],
+  ["Soap","Shampoo"], ["Pencil","Pen"], ["Hotel","Hostel"], ["Island","Peninsula"],
+  ["Magician","Clown"], ["Piano","Keyboard"], ["Soup","Stew"], ["Mirror","Window"],
+  ["Diamond","Crystal"], ["Airport","Station"], ["Teacher","Coach"], ["Jungle","Forest"],
+  ["Volcano","Geyser"], ["Pirate","Sailor"], ["Ghost","Zombie"], ["Camera","Telescope"],
+  ["Butter","Cheese"], ["Wallet","Purse"], ["Storm","Breeze"], ["Robot","Alien"],
+  ["Honey","Syrup"], ["Candle","Lantern"], ["Puzzle","Riddle"], ["Bridge","Tunnel"],
+  ["Circus","Carnival"], ["Whisper","Shout"], ["Anchor","Compass"], ["Bakery","Cafe"],
 ];
 
 const genCode = () => Math.random().toString(36).slice(2,8).toUpperCase();
 const genId   = () => Math.random().toString(36).slice(2,10);
+const pick    = (arr) => arr[Math.floor(Math.random()*arr.length)];
+const shuffle = (arr) => [...arr].sort(()=>Math.random()-.5);
+const norm    = (s) => (s||"").trim().toLowerCase().replace(/[^a-z0-9]/g,"");
 
 // ─── Stars ───────────────────────────────────────────────────────────────────
 function Stars() {
@@ -209,326 +276,292 @@ function Stars() {
   );
 }
 
-// ─── Timer ring ───────────────────────────────────────────────────────────────
-function TimerRing({seconds, total}) {
-  const r    = 32;
-  const circ = 2*Math.PI*r;
-  const pct  = seconds/total;
-  const col  = pct>.5?"#22C55E":pct>.25?"#EAB308":"#EF4444";
-  return (
-    <div className="timer-ring">
-      <svg className="timer-svg" width="80" height="80" viewBox="0 0 80 80">
-        <circle className="timer-track" cx="40" cy="40" r={r}/>
-        <circle className="timer-fill"  cx="40" cy="40" r={r}
-          stroke={col} strokeDasharray={circ} strokeDashoffset={circ*(1-pct)}/>
-      </svg>
-      <div className="timer-text" style={{color:col}}>{seconds}</div>
-    </div>
-  );
-}
-
 // ─── App ─────────────────────────────────────────────────────────────────────
 export default function App() {
-  const [screen,       setScreen]       = useState("home");
-  const [playerName,   setPlayerName]   = useState("");
-  const [roomCode,     setRoomCode]     = useState("");
-  const [joinCode,     setJoinCode]     = useState("");
-  const [playerId]                      = useState(()=>genId());
-  const [room,         setRoom]         = useState(null);
-  const [myRole,       setMyRole]       = useState(null);
-  const [notification, setNotification] = useState(null);
-  const [voteTarget,   setVoteTarget]   = useState(null);
-  const [hasVoted,     setHasVoted]     = useState(false);
-  const [discussTimer, setDiscussTimer] = useState(0);
-  const [aiNarration,  setAiNarration]  = useState("");
-  const [loadingAI,    setLoadingAI]    = useState(false);
-  const [myTasks,      setMyTasks]      = useState([]);
-  const [completedTasks,setCompletedTasks]=useState([]);
-  const [loading,      setLoading]      = useState(false);
-  const timerRef = useRef(null);
-  const unsubRef = useRef(null);
-  const prevPhase = useRef(null);
+  const [playerId]                    = useState(()=>genId());
+  const [playerName, setPlayerName]   = useState("");
+  const [joinCode,   setJoinCode]     = useState("");
+  const [roomCode,   setRoomCode]     = useState("");
+  const [room,       setRoom]         = useState(null);
+  const [joined,     setJoined]       = useState(false);
+  const [notification,setNotification]= useState(null);
+  const [loading,    setLoading]      = useState(false);
+  const [busy,       setBusy]         = useState(false);
+  const [hintText,   setHintText]     = useState("");
+  const [guessText,  setGuessText]    = useState("");
+  const roomRef = useRef(null);
 
-  const notify = (msg) => {
+  const notify = useCallback((msg)=>{
     setNotification(msg);
-    setTimeout(()=>setNotification(null), 3000);
-  };
+    setTimeout(()=>setNotification(null), 3200);
+  },[]);
 
-  // ── Real-time subscription ─────────────────────────────────────────────────
-  const subscribeToRoom = useCallback((code) => {
-    if (unsubRef.current) unsubRef.current();
-    unsubRef.current = subscribeRoom(code, (state) => {
-      setRoom(state);
-    });
-  }, []);
+  useEffect(()=>{ if (configError) notify(configError); },[notify]);
 
-  useEffect(()=>{ return ()=>{ if(unsubRef.current) unsubRef.current(); }; },[]);
+  // Only replace state when it actually changed, so the 2.5s safety poll below
+  // doesn't re-render (and fight input focus) on every tick.
+  const applyRoom = useCallback((next)=>{
+    if (!next) return;
+    const prev = roomRef.current;
+    if (prev && JSON.stringify(prev) === JSON.stringify(next)) return;
+    roomRef.current = next;
+    setRoom(next);
+  },[]);
 
-  // Surface a missing/incorrect Supabase config instead of failing silently
-  useEffect(()=>{ if (configError) notify(configError); },[]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // ── Phase transition effects ───────────────────────────────────────────────
+  // Realtime, plus a slow poll as a fallback. Realtime needs public.rooms to be
+  // in the supabase_realtime publication; if that was missed the poll still
+  // keeps everyone in sync, just a beat slower.
   useEffect(()=>{
-    if (!room) return;
-    const phase = room.phase;
+    if (!joined || !roomCode) return;
+    const unsub = subscribeRoom(roomCode, applyRoom);
+    const poll  = setInterval(async ()=>{
+      const state = await fetchRoom(roomCode);
+      if (state) applyRoom(state);
+    }, 2500);
+    return ()=>{ unsub(); clearInterval(poll); };
+  },[joined, roomCode, applyRoom]);
 
-    if (room.winner && screen !== "victory") { setScreen("victory"); return; }
-    if (phase === "game" && screen === "role") setScreen("game");
+  // Clear the hint box whenever the round moves on.
+  useEffect(()=>{ setHintText(""); },[room?.round, room?.phase]);
 
-    // Discussion countdown (client-side timer driven by server timestamp)
-    if (phase === "discuss" && room.discussEnd) {
-      clearInterval(timerRef.current);
-      timerRef.current = setInterval(async ()=>{
-        const left = Math.max(0, Math.ceil((room.discussEnd - Date.now())/1000));
-        setDiscussTimer(left);
-        if (left === 0) {
-          clearInterval(timerRef.current);
-          // Only host transitions phase to avoid race
-          if (room.host === playerId) {
-            const fresh = await fetchRoom(roomCode);
-            if (fresh && fresh.phase === "discuss") {
-              await updateRoom(roomCode, {...fresh, phase:"vote", votes:{}, voteEnd: Date.now()+60000});
-            }
-          }
-        }
-      }, 1000);
-      return ()=>clearInterval(timerRef.current);
-    }
-
-    // Reset vote state when entering vote phase fresh
-    if (phase === "vote" && prevPhase.current !== "vote") {
-      setHasVoted(false);
-      setVoteTarget(null);
-    }
-    prevPhase.current = phase;
-  }, [room, screen, playerId, roomCode]);
-
-  // ── Create room ────────────────────────────────────────────────────────────
+  // ── Create / join ──────────────────────────────────────────────────────────
   async function handleCreate() {
     if (!playerName.trim()) { notify("Enter your name first!"); return; }
     setLoading(true);
     const code = genCode();
-    const me   = { id:playerId, name:playerName.trim(), avatar:AVATARS[Math.floor(Math.random()*AVATARS.length)], alive:true };
-    const state = { code, host:playerId, players:[me], phase:"lobby", log:["🚀 Room created. Share the code!"] };
+    const me   = { id:playerId, name:playerName.trim(), avatar:pick(AVATARS) };
+    const state = {
+      code, host:playerId, players:[me], phase:"lobby",
+      settings:{ rounds:2, blankImpostor:false },
+      log:["🚀 Room created. Share the code!"],
+    };
     const { ok, error } = await createRoom(code, state);
     if (!ok) { notify(error); setLoading(false); return; }
-    setRoomCode(code);
-    setRoom(state);
-    subscribeToRoom(code);
-    setScreen("lobby");
+    setRoomCode(code); applyRoom({...state, rev:0}); setJoined(true);
     setLoading(false);
   }
 
-  // ── Join room ──────────────────────────────────────────────────────────────
   async function handleJoin() {
     if (!playerName.trim()) { notify("Enter your name first!"); return; }
     if (!joinCode.trim())   { notify("Enter a room code!");     return; }
     const code = joinCode.trim().toUpperCase();
     setLoading(true);
-    const { state, error } = await fetchRoomResult(code);
-    if (!state) { notify(error?.code === "PGRST116" ? "Room not found!" : describeError(error)); setLoading(false); return; }
-    if (state.phase !== "lobby"){ notify("Game already in progress!"); setLoading(false); return; }
-    if (state.players.length>=10){ notify("Room is full!");            setLoading(false); return; }
 
-    const alreadyIn = state.players.find(p=>p.id===playerId);
-    if (alreadyIn) {
-      setRoomCode(code); setRoom(state); subscribeToRoom(code); setScreen("lobby");
+    const { state, error } = await fetchRoomResult(code);
+    if (!state) {
+      notify(error?.code === "PGRST116" ? "Room not found!" : describeError(error));
       setLoading(false); return;
     }
-    const me = { id:playerId, name:playerName.trim(), avatar:AVATARS[Math.floor(Math.random()*AVATARS.length)], alive:true };
-    const updated = {...state, players:[...state.players, me], log:[...state.log, `👋 ${me.name} joined`]};
-    await updateRoom(code, updated);
-    setRoomCode(code); setRoom(updated); subscribeToRoom(code); setScreen("lobby");
+    if (state.phase !== "lobby" && !state.players.some(p=>p.id===playerId)) {
+      notify("That game already started!"); setLoading(false); return;
+    }
+    if (state.players.length >= 10 && !state.players.some(p=>p.id===playerId)) {
+      notify("Room is full!"); setLoading(false); return;
+    }
+
+    const me = { id:playerId, name:playerName.trim(), avatar:pick(AVATARS) };
+    const { ok, state:fresh, error:err2 } = await mutateRoom(code, (s)=>{
+      if (s.players.some(p=>p.id===playerId)) return null;
+      s.players = [...s.players, me];
+      s.log = [...s.log, `👋 ${me.name} joined`];
+      return s;
+    });
+    if (!ok) { notify(err2); setLoading(false); return; }
+
+    setRoomCode(code); applyRoom(fresh); setJoined(true);
     setLoading(false);
   }
 
-  // ── Start game ─────────────────────────────────────────────────────────────
-  async function startGame() {
-    const state = await fetchRoom(roomCode);
-    if (!state) return;
-    if (state.players.length < 3) { notify("Need at least 3 players!"); return; }
-
-    const shuffled = [...state.players].sort(()=>Math.random()-.5);
-    const impCount = Math.max(1, Math.floor(state.players.length/5));
-    const roles    = {};
-    shuffled.forEach((p,i)=>{ roles[p.id] = i<impCount ? "impostor" : "crewmate"; });
-
-    const taskMap = {};
-    shuffled.forEach(p=>{
-      if (roles[p.id]==="crewmate") {
-        taskMap[p.id] = [...TASKS].sort(()=>Math.random()-.5).slice(0,4);
-      }
+  // ── Host: settings + start ─────────────────────────────────────────────────
+  async function setSetting(patch) {
+    await mutateRoom(roomCode, (s)=>{
+      if (s.host !== playerId || s.phase !== "lobby") return null;
+      s.settings = {...s.settings, ...patch};
+      return s;
     });
-
-    const updated = {
-      ...state, phase:"game", roles, taskMap,
-      tasksCompleted:{}, votes:{}, log:[...state.log,"🎮 Game started!"],
-    };
-    await updateRoom(roomCode, updated);
-    setMyRole(roles[playerId]);
-    setMyTasks(taskMap[playerId]||[]);
-    setCompletedTasks([]);
-    setHasVoted(false);
-    setVoteTarget(null);
-    setScreen("role");
-    getAINarration(state.players, impCount);
   }
 
-  // ── AI narration ───────────────────────────────────────────────────────────
-  async function getAINarration(players, impCount) {
-    setLoadingAI(true);
-    try {
-      const res = await fetch("https://api.anthropic.com/v1/messages",{
-        method:"POST",
-        headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({
-          model:"claude-sonnet-4-6", max_tokens:150,
-          messages:[{role:"user", content:
-            `You are the AI narrator for an Impostor space game (like Among Us). `+
-            `${players.length} crewmates are aboard. ${impCount} of them is secretly an impostor. `+
-            `Write a short dramatic atmospheric opening narration (2-3 sentences, max 80 words). `+
-            `Be mysterious and tense. Don't reveal who the impostor is.`
-          }]
-        })
-      });
-      const data = await res.json();
-      setAiNarration(data.content?.[0]?.text || "");
-    } catch {
-      setAiNarration("The ship hurtles through the void. Among you walks a traitor. Trust no one.");
-    }
-    setLoadingAI(false);
+  async function startGame() {
+    setBusy(true);
+    const { ok, error } = await mutateRoom(roomCode, (s)=>{
+      if (s.host !== playerId || s.phase !== "lobby") return null;
+      if (s.players.length < 3) return null;
+
+      const [civilian, decoy] = pick(WORD_PAIRS);
+      const impCount = s.players.length >= 7 ? 2 : 1;
+      const order    = shuffle(s.players);
+      const roles    = {};
+      order.forEach((p,i)=>{ roles[p.id] = i < impCount ? "impostor" : "crew"; });
+
+      const rounds = s.settings?.rounds ?? 2;
+      const hints  = {};
+      for (let r=1; r<=rounds; r++) hints[r] = {};
+
+      return {
+        ...s,
+        phase:"reveal", roles, hints, ready:{}, votes:{},
+        round:1, totalRounds:rounds,
+        words:{ civilian, impostor: s.settings?.blankImpostor ? null : decoy },
+        ejected:null, guess:null, winner:null,
+        log:[...s.log, "🎬 Words dealt — check yours!"],
+      };
+    });
+    setBusy(false);
+    if (!ok && error) notify(error);
+    else if (room && room.players.length < 3) notify("Need at least 3 players!");
   }
 
-  // ── Kill ───────────────────────────────────────────────────────────────────
-  async function killPlayer(targetId) {
-    const state = await fetchRoom(roomCode);
-    if (!state) return;
-    const target = state.players.find(p=>p.id===targetId);
-    if (!target?.alive) return;
-
-    const updated = {
-      ...state,
-      players: state.players.map(p=>p.id===targetId?{...p,alive:false}:p),
-      log: [...state.log, `☠️ ${target.name} was found dead`],
-    };
-
-    const alive      = updated.players.filter(p=>p.alive);
-    const aliveImps  = alive.filter(p=>state.roles[p.id]==="impostor");
-    const aliveCrew  = alive.filter(p=>state.roles[p.id]==="crewmate");
-    if (aliveImps.length >= aliveCrew.length) updated.winner = "impostor";
-
-    await updateRoom(roomCode, updated);
-    notify(`💀 ${target.name} eliminated`);
-  }
-
-  // ── Call meeting ───────────────────────────────────────────────────────────
-  async function callMeeting() {
-    const state = await fetchRoom(roomCode);
-    if (!state || state.phase==="discuss" || state.phase==="vote") return;
-    const me = state.players.find(p=>p.id===playerId);
-    const updated = {
-      ...state, phase:"discuss",
-      discussEnd: Date.now()+45000,
-      votes:{},
-      log:[...state.log, `🚨 ${me?.name||"Someone"} called an emergency meeting!`],
-    };
-    await updateRoom(roomCode, updated);
-    setHasVoted(false);
-    setVoteTarget(null);
-  }
-
-  // ── Vote ───────────────────────────────────────────────────────────────────
-  async function castVote(targetId) {
-    if (hasVoted) return;
-    const state = await fetchRoom(roomCode);
-    if (!state) return;
-    const me = state.players.find(p=>p.id===playerId);
-    if (!me?.alive) return;
-
-    const newVotes    = {...(state.votes||{}), [playerId]:targetId};
-    const alivePlayers= state.players.filter(p=>p.alive);
-    let updated       = {...state, votes:newVotes, log:[...state.log, `🗳️ ${me.name} voted`]};
-
-    if (Object.keys(newVotes).length >= alivePlayers.length) {
-      const tally = {};
-      Object.values(newVotes).forEach(v=>{ tally[v]=(tally[v]||0)+1; });
-      const sorted = Object.entries(tally).sort((a,b)=>b[1]-a[1]);
-      const [topId, topCount] = sorted[0]||[];
-      const tied  = sorted.filter(([,c])=>c===topCount).length>1;
-
-      if (!tied && topId && topId!=="skip") {
-        const ejected = state.players.find(p=>p.id===topId);
-        updated.players = updated.players.map(p=>p.id===topId?{...p,alive:false}:p);
-        updated.log = [...updated.log, `⚖️ ${ejected?.name} was ejected (${topCount} votes)`];
-
-        const alive     = updated.players.filter(p=>p.alive);
-        const aliveImps = alive.filter(p=>state.roles[p.id]==="impostor");
-        const aliveCrew = alive.filter(p=>state.roles[p.id]==="crewmate");
-        if (aliveImps.length===0)                   updated.winner="crewmate";
-        else if (aliveImps.length>=aliveCrew.length) updated.winner="impostor";
-      } else {
-        updated.log = [...updated.log, "⚖️ No majority — no one ejected"];
+  // ── Ready → hints ──────────────────────────────────────────────────────────
+  async function markReady() {
+    setBusy(true);
+    await mutateRoom(roomCode, (s)=>{
+      if (s.phase !== "reveal") return null;
+      s.ready = {...(s.ready||{}), [playerId]:true};
+      if (s.players.every(p=>s.ready[p.id])) {
+        s.phase = "hint";
+        s.log = [...s.log, "✍️ Round 1 — give your hint"];
       }
-      updated.phase = "game";
-      updated.votes = {};
-    }
-
-    await updateRoom(roomCode, updated);
-    setHasVoted(true);
-    setVoteTarget(targetId);
+      return s;
+    });
+    setBusy(false);
   }
 
-  // ── Complete task ──────────────────────────────────────────────────────────
-  async function completeTask(task) {
-    if (completedTasks.includes(task)) return;
-    const newCompleted = [...completedTasks, task];
-    setCompletedTasks(newCompleted);
-
-    const state = await fetchRoom(roomCode);
-    if (!state) return;
-    const allTasks   = Object.values(state.taskMap||{}).flat();
-    const prevDone   = Object.values(state.tasksCompleted||{}).flat();
-    const updated    = {...state, tasksCompleted:{...(state.tasksCompleted||{}), [playerId]:newCompleted}};
-
-    if (prevDone.length+1 >= allTasks.length) {
-      updated.winner = "crewmate";
-      updated.log    = [...(state.log||[]), "✅ All tasks complete! Crewmates win!"];
-    }
-    await updateRoom(roomCode, updated);
-    notify(`✅ ${task}`);
+  async function submitHint() {
+    const text = hintText.trim();
+    if (!text) { notify("Type a hint first!"); return; }
+    if (text.split(/\s+/).length > 3) { notify("Keep it to 3 words or fewer!"); return; }
+    setBusy(true);
+    const { ok, error } = await mutateRoom(roomCode, (s)=>{
+      if (s.phase !== "hint") return null;
+      const r = String(s.round);
+      s.hints = {...s.hints, [r]: {...(s.hints?.[r]||{}), [playerId]: text}};
+      if (s.players.every(p=>s.hints[r][p.id])) {
+        if (s.round < s.totalRounds) {
+          s.round += 1;
+          s.log = [...s.log, `✍️ Round ${s.round} — give your hint`];
+        } else {
+          s.phase = "vote";
+          s.log = [...s.log, "🗳️ All hints in — vote for the impostor!"];
+        }
+      }
+      return s;
+    });
+    setBusy(false);
+    if (!ok) notify(error);
   }
 
-  // ── Leave ──────────────────────────────────────────────────────────────────
+  // ── Voting ─────────────────────────────────────────────────────────────────
+  async function castVote(targetId) {
+    setBusy(true);
+    await mutateRoom(roomCode, (s)=>{
+      if (s.phase !== "vote" || s.votes?.[playerId]) return null;
+      s.votes = {...(s.votes||{}), [playerId]:targetId};
+
+      if (!s.players.every(p=>s.votes[p.id])) return s;
+
+      const tally = {};
+      Object.values(s.votes).forEach(v=>{ tally[v] = (tally[v]||0)+1; });
+      const ranked = Object.entries(tally).sort((a,b)=>b[1]-a[1]);
+      const [topId, topCount] = ranked[0];
+      const tied = ranked.filter(([,c])=>c===topCount).length > 1;
+
+      if (tied) {
+        s.ejected = null;
+        s.winner  = "impostor";
+        s.phase   = "over";
+        s.log = [...s.log, "⚖️ Tied vote — the impostor walks free!"];
+        return s;
+      }
+
+      s.ejected = topId;
+      const who = s.players.find(p=>p.id===topId);
+      s.log = [...s.log, `⚖️ ${who?.name} was voted out (${topCount})`];
+
+      if (s.roles[topId] === "impostor") {
+        // Caught — but the impostor gets one shot at stealing it back.
+        s.phase = "guess";
+        s.log = [...s.log, "🎯 Caught! One guess at the real word…"];
+      } else {
+        s.winner = "impostor";
+        s.phase  = "over";
+      }
+      return s;
+    });
+    setBusy(false);
+  }
+
+  async function submitGuess() {
+    const text = guessText.trim();
+    if (!text) { notify("Type your guess!"); return; }
+    setBusy(true);
+    await mutateRoom(roomCode, (s)=>{
+      if (s.phase !== "guess") return null;
+      const right = norm(text) === norm(s.words.civilian);
+      s.guess  = text;
+      s.winner = right ? "impostor" : "crew";
+      s.phase  = "over";
+      s.log = [...s.log, right ? "🎯 Guessed it — impostor steals the win!" : "🛡️ Wrong guess — crew wins!"];
+      return s;
+    });
+    setBusy(false);
+    setGuessText("");
+  }
+
+  // ── Play again / leave ─────────────────────────────────────────────────────
+  async function playAgain() {
+    setBusy(true);
+    await mutateRoom(roomCode, (s)=>{
+      if (s.host !== playerId) return null;
+      return {
+        ...s, phase:"lobby", roles:{}, hints:{}, ready:{}, votes:{},
+        round:1, words:null, ejected:null, guess:null, winner:null,
+        log:["🔄 New round — waiting for the host"],
+      };
+    });
+    setBusy(false);
+  }
+
   async function leaveRoom() {
-    if (unsubRef.current) { unsubRef.current(); unsubRef.current=null; }
     if (roomCode) {
       const state = await fetchRoom(roomCode);
       if (state) {
         const remaining = state.players.filter(p=>p.id!==playerId);
-        if (remaining.length===0) await deleteRoom(roomCode);
-        else {
-          const newHost = remaining.find(p=>p.id===state.host) ? state.host : remaining[0].id;
-          await updateRoom(roomCode, {...state, players:remaining, host:newHost, log:[...state.log,"👋 A player left"]});
-        }
+        if (remaining.length === 0) await deleteRoom(roomCode);
+        else await mutateRoom(roomCode, (s)=>{
+          s.players = s.players.filter(p=>p.id!==playerId);
+          if (s.players.length === 0) return null;
+          if (s.host === playerId) s.host = s.players[0].id;
+          s.log = [...s.log, "👋 A player left"];
+          // Don't strand everyone mid-round waiting on someone who left.
+          if (s.phase !== "lobby" && s.phase !== "over") { s.phase = "lobby"; s.winner = null; }
+          return s;
+        });
       }
     }
-    setScreen("home"); setRoom(null); setRoomCode(""); setMyRole(null);
-    setHasVoted(false); setVoteTarget(null); setAiNarration(""); setMyTasks([]); setCompletedTasks([]);
+    roomRef.current = null;
+    setJoined(false); setRoom(null); setRoomCode(""); setHintText(""); setGuessText("");
   }
 
-  // ─── Derived ──────────────────────────────────────────────────────────────
-  const me         = room?.players?.find(p=>p.id===playerId);
-  const isHost     = room?.host===playerId;
-  const isImpostor = myRole==="impostor";
-  const myAlive    = me?.alive!==false;
-  const allTasks   = Object.values(room?.taskMap||{}).flat();
-  const allDone    = Object.values(room?.tasksCompleted||{}).flat();
-  const taskPct    = allTasks.length ? (allDone.length/allTasks.length)*100 : 0;
+  // ─── Derived ───────────────────────────────────────────────────────────────
+  const isHost    = room?.host === playerId;
+  const myRole    = room?.roles?.[playerId];
+  const amImpostor= myRole === "impostor";
+  const players   = room?.players || [];
+  const roundKey  = String(room?.round ?? 1);
+  const roundHints= room?.hints?.[roundKey] || {};
+  const iHinted   = Boolean(roundHints[playerId]);
+  const myVote    = room?.votes?.[playerId];
+  const shell = (body)=>(
+    <>
+      <style>{CSS}</style>
+      <Stars/>
+      {notification && <div className="notification">{notification}</div>}
+      <div className="app" style={{position:"relative",zIndex:1,gap:16,paddingTop:40}}>{body}</div>
+    </>
+  );
 
-  // ─── Screens ──────────────────────────────────────────────────────────────
-
-  // HOME
-  if (screen==="home") return (
+  // ─── HOME ──────────────────────────────────────────────────────────────────
+  if (!joined || !room) return (
     <>
       <style>{CSS}</style>
       <Stars/>
@@ -536,7 +569,7 @@ export default function App() {
       <div className="app" style={{position:"relative",zIndex:1,gap:24,paddingTop:60,justifyContent:"center",minHeight:"100vh"}}>
         <div style={{textAlign:"center",marginBottom:8}}>
           <div className="title">IMPOSTOR</div>
-          <div className="subtitle" style={{marginTop:8}}>AMONG THE STARS</div>
+          <div className="subtitle" style={{marginTop:8}}>ONE OF YOU HAS THE WRONG WORD</div>
         </div>
 
         <div className="card" style={{maxWidth:420}}>
@@ -567,298 +600,312 @@ export default function App() {
           </div>
         </div>
 
-        <div className="text-muted text-center" style={{maxWidth:320}}>
-          3–10 players · 1 impostor per 5 crew · Real-time multiplayer via Supabase
+        <div className="text-muted text-center" style={{maxWidth:340}}>
+          3–10 players · Everyone gets a word — the impostor's is wrong.
+          Drop hints, then vote out the faker.
         </div>
       </div>
     </>
   );
 
-  // LOBBY
-  if (screen==="lobby") return (
-    <>
-      <style>{CSS}</style>
-      <Stars/>
-      {notification && <div className="notification">{notification}</div>}
-      <div className="app" style={{position:"relative",zIndex:1,gap:16,paddingTop:40}}>
-        <div className="title" style={{fontSize:"1.5rem"}}>IMPOSTOR</div>
+  // ─── LOBBY ─────────────────────────────────────────────────────────────────
+  if (room.phase === "lobby") return shell(<>
+    <div className="title" style={{fontSize:"1.5rem"}}>IMPOSTOR</div>
 
-        <div className="card">
-          <div className="card-title">ROOM CODE — SHARE THIS</div>
-          <div className="room-code" onClick={()=>{navigator.clipboard?.writeText(roomCode); notify("📋 Copied!");}}>
-            {roomCode}
+    <div className="card">
+      <div className="card-title">ROOM CODE — SHARE THIS</div>
+      <div className="room-code" onClick={()=>{navigator.clipboard?.writeText(roomCode); notify("📋 Copied!");}}>
+        {roomCode}
+      </div>
+      <div className="text-muted text-center mt-2">Click to copy · Friends open the app and enter this code</div>
+    </div>
+
+    <div className="card">
+      <div className="card-title">PLAYERS — {players.length}/10</div>
+      <div className="player-list">
+        {players.map(p=>(
+          <div key={p.id} className="player-item">
+            <div className="player-avatar">{p.avatar}</div>
+            <span className="player-name">{p.name}</span>
+            {p.id===room.host && <span className="player-badge badge-host">HOST</span>}
+            {p.id===playerId && p.id!==room.host && (
+              <span className="player-badge" style={{background:"rgba(59,130,246,.15)",color:"var(--blue)",border:"1px solid rgba(59,130,246,.3)"}}>YOU</span>
+            )}
           </div>
-          <div className="text-muted text-center mt-2">Click to copy · Friends open the app and enter this code</div>
-        </div>
+        ))}
+      </div>
 
+      {isHost ? (<>
+        <hr className="divider"/>
+        <div className="setting-row">
+          <span>Hint rounds</span>
+          <div className="seg">
+            {[1,2,3].map(n=>(
+              <button key={n} className={room.settings?.rounds===n?"on":""}
+                onClick={()=>setSetting({rounds:n})}>{n}</button>
+            ))}
+          </div>
+        </div>
+        <div className="setting-row">
+          <span>Impostor gets</span>
+          <div className="seg">
+            <button className={!room.settings?.blankImpostor?"on":""}
+              onClick={()=>setSetting({blankImpostor:false})}>A wrong word</button>
+            <button className={room.settings?.blankImpostor?"on":""}
+              onClick={()=>setSetting({blankImpostor:true})}>No word</button>
+          </div>
+        </div>
+        <hr className="divider"/>
+        <button className="btn btn-success btn-full" onClick={startGame}
+          disabled={busy || players.length<3}>
+          🚀 START GAME{players.length<3?` (need ${3-players.length} more)`:""}
+        </button>
+      </>) : (
+        <div className="text-muted text-center mt-2 pulse">Waiting for host to start…</div>
+      )}
+    </div>
+
+    <button className="btn btn-ghost btn-sm" onClick={leaveRoom}>← Leave Room</button>
+  </>);
+
+  // ─── REVEAL ────────────────────────────────────────────────────────────────
+  if (room.phase === "reveal") {
+    const readyCount = Object.keys(room.ready||{}).length;
+    const iAmReady   = Boolean(room.ready?.[playerId]);
+    return shell(<>
+      <div className="round-badge">YOUR SECRET WORD</div>
+
+      <div className="card">
+        <div className={`word-card${amImpostor && !room.words?.impostor ? " impostor":""}`}>
+          <div className="word-label">
+            {amImpostor && !room.words?.impostor ? "YOU ARE THE IMPOSTOR" : "EVERYONE GOT A WORD"}
+          </div>
+          <div className="word-value">
+            {amImpostor
+              ? (room.words?.impostor || "— NO WORD —")
+              : room.words?.civilian}
+          </div>
+        </div>
+        <div className="text-muted text-center mt-2" style={{marginTop:14}}>
+          {amImpostor && !room.words?.impostor
+            ? "Blend in. Listen to the hints and fake it."
+            : "One player is holding a different word. Don't make it obvious."}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-title">READY — {readyCount}/{players.length}</div>
+        {iAmReady
+          ? <div className="text-muted text-center pulse">Waiting for everyone else…</div>
+          : <button className="btn btn-primary btn-full" onClick={markReady} disabled={busy}>
+              {busy ? <span className="spinner"/> : "✅ GOT IT"}
+            </button>}
+      </div>
+
+      <button className="btn btn-ghost btn-sm" onClick={leaveRoom}>← Leave Room</button>
+    </>);
+  }
+
+  // ─── HINT ROUNDS ───────────────────────────────────────────────────────────
+  if (room.phase === "hint") {
+    const submitted = Object.keys(roundHints).length;
+    return shell(<>
+      <div className="round-badge">ROUND {room.round} OF {room.totalRounds}</div>
+
+      {room.round > 1 && (
         <div className="card">
-          <div className="card-title">CREW MANIFEST — {room?.players?.length||0}/10</div>
-          <div className="player-list">
-            {room?.players?.map(p=>(
-              <div key={p.id} className="player-item">
-                <div className="player-avatar">{p.avatar}</div>
-                <span className="player-name">{p.name}</span>
-                {p.id===room.host  && <span className="player-badge badge-host">HOST</span>}
-                {p.id===playerId && p.id!==room.host && <span className="player-badge" style={{background:"rgba(59,130,246,.15)",color:"var(--blue)",border:"1px solid rgba(59,130,246,.3)"}}>YOU</span>}
+          <div className="card-title">EARLIER HINTS</div>
+          {Array.from({length:room.round-1},(_,i)=>i+1).map(r=>(
+            <div key={r} style={{marginBottom:10}}>
+              <div className="text-muted" style={{fontSize:".7rem",letterSpacing:".14em",marginBottom:4}}>ROUND {r}</div>
+              {players.map(p=>(
+                <div key={p.id} className="hint-row">
+                  <span className="hint-author">{p.avatar} {p.name}</span>
+                  <span className="hint-text">{room.hints?.[r]?.[p.id] || "—"}</span>
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="card">
+        <div className="card-title">YOUR WORD</div>
+        <div className="word-value text-center" style={{fontSize:"1.3rem"}}>
+          {amImpostor ? (room.words?.impostor || "— NO WORD —") : room.words?.civilian}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-title">YOUR HINT — {submitted}/{players.length} IN</div>
+        {iHinted ? (<>
+          <div className="hint-row">
+            <span className="hint-author">You said</span>
+            <span className="hint-text">{roundHints[playerId]}</span>
+          </div>
+          <div className="text-muted text-center mt-2 pulse">Waiting for the others…</div>
+        </>) : (
+          <div className="stack">
+            <input className="input" placeholder="One word (or up to three)…" value={hintText}
+              onChange={e=>setHintText(e.target.value)} maxLength={40}
+              onKeyDown={e=>e.key==="Enter"&&submitHint()}/>
+            <button className="btn btn-primary btn-full" onClick={submitHint} disabled={busy}>
+              {busy ? <span className="spinner"/> : "SUBMIT HINT"}
+            </button>
+            <div className="text-muted text-center">
+              Describe your word without saying it.
+            </div>
+          </div>
+        )}
+
+        <hr className="divider"/>
+        {players.map(p=>(
+          <div key={p.id} className="hint-row">
+            <span className="hint-author">{p.avatar} {p.name}</span>
+            <span className={roundHints[p.id]?"hint-text":"hint-text hint-pending"}>
+              {roundHints[p.id] ? (iHinted ? roundHints[p.id] : "✔ submitted") : "thinking…"}
+            </span>
+          </div>
+        ))}
+      </div>
+
+      <button className="btn btn-ghost btn-sm" onClick={leaveRoom}>← Leave Room</button>
+    </>);
+  }
+
+  // ─── VOTE ──────────────────────────────────────────────────────────────────
+  if (room.phase === "vote") {
+    const voted = Object.keys(room.votes||{}).length;
+    return shell(<>
+      <div className="round-badge">WHO IS THE IMPOSTOR?</div>
+
+      <div className="card">
+        <div className="card-title">ALL HINTS</div>
+        {Array.from({length:room.totalRounds},(_,i)=>i+1).map(r=>(
+          <div key={r} style={{marginBottom:10}}>
+            <div className="text-muted" style={{fontSize:".7rem",letterSpacing:".14em",marginBottom:4}}>ROUND {r}</div>
+            {players.map(p=>(
+              <div key={p.id} className="hint-row">
+                <span className="hint-author">{p.avatar} {p.name}</span>
+                <span className="hint-text">{room.hints?.[r]?.[p.id] || "—"}</span>
               </div>
             ))}
           </div>
-
-          {isHost && (
-            <>
-              <hr className="divider"/>
-              <button className="btn btn-success btn-full" onClick={startGame}
-                disabled={!room?.players||room.players.length<3}>
-                🚀 LAUNCH GAME{room?.players?.length<3?` (need ${3-(room?.players?.length||0)} more)`:""}
-              </button>
-            </>
-          )}
-          {!isHost && <div className="text-muted text-center mt-2 pulse">Waiting for host to launch…</div>}
-        </div>
-
-        <button className="btn btn-ghost btn-sm" onClick={leaveRoom}>← Leave Room</button>
+        ))}
       </div>
-    </>
-  );
 
-  // ROLE REVEAL
-  if (screen==="role") return (
-    <>
-      <style>{CSS}</style>
-      <Stars/>
-      <div className="app" style={{position:"relative",zIndex:1,justifyContent:"center",minHeight:"100vh"}}>
-        <div className="card" style={{maxWidth:400,textAlign:"center"}}>
-          <div className="role-reveal">
-            <div className={`role-card ${myRole}`}>
-              <div className="role-icon">{myRole==="impostor"?"🔪":"👨‍🚀"}</div>
-              <div className="role-label">{myRole==="impostor"?"IMPOSTOR":"CREWMATE"}</div>
-            </div>
-            <div style={{fontFamily:"Orbitron,monospace",fontSize:"1rem",marginBottom:12}}>
-              {myRole==="impostor"
-                ?"Eliminate crewmates without being caught"
-                :"Complete tasks & find the impostor"}
-            </div>
-            {loadingAI
-              ? <div className="text-muted pulse" style={{marginBottom:20}}>AI Narrator preparing…</div>
-              : aiNarration && <div className="text-muted text-sm" style={{fontStyle:"italic",lineHeight:1.7,marginBottom:20}}>"{aiNarration}"</div>
-            }
-            <button className="btn btn-primary btn-full" onClick={()=>setScreen("game")}>
-              ENTER THE SHIP →
+      <div className="card">
+        <div className="card-title">YOUR VOTE — {voted}/{players.length} IN</div>
+        <div className="stack">
+          {players.filter(p=>p.id!==playerId).map(p=>(
+            <button key={p.id}
+              className={`vote-option${myVote===p.id?" selected":""}`}
+              onClick={()=>castVote(p.id)} disabled={busy || Boolean(myVote)}>
+              <span>{p.avatar}</span>
+              <span>{p.name}</span>
+              {myVote===p.id && <span className="vote-count">your vote</span>}
+            </button>
+          ))}
+        </div>
+        {myVote && <div className="text-muted text-center mt-2 pulse">Waiting for the others…</div>}
+      </div>
+
+      <button className="btn btn-ghost btn-sm" onClick={leaveRoom}>← Leave Room</button>
+    </>);
+  }
+
+  // ─── IMPOSTOR'S LAST GUESS ─────────────────────────────────────────────────
+  if (room.phase === "guess") {
+    const caught = players.find(p=>p.id===room.ejected);
+    return shell(<>
+      <div className="round-badge">CAUGHT!</div>
+      <div className="card">
+        <div className="text-center" style={{fontSize:"1.05rem",marginBottom:8}}>
+          {caught?.avatar} <strong>{caught?.name}</strong> was the impostor.
+        </div>
+        <div className="text-muted text-center">
+          One shot at the real word — guess it right and the win is stolen.
+        </div>
+      </div>
+
+      <div className="card">
+        {room.ejected === playerId ? (
+          <div className="stack">
+            <div className="card-title">WHAT WAS THE REAL WORD?</div>
+            <input className="input" placeholder="Your guess…" value={guessText}
+              onChange={e=>setGuessText(e.target.value)} maxLength={40}
+              onKeyDown={e=>e.key==="Enter"&&submitGuess()}/>
+            <button className="btn btn-primary btn-full" onClick={submitGuess} disabled={busy}>
+              {busy ? <span className="spinner"/> : "🎯 LOCK IT IN"}
             </button>
           </div>
+        ) : (
+          <div className="text-muted text-center pulse">
+            {caught?.name} is guessing the word…
+          </div>
+        )}
+      </div>
+    </>);
+  }
+
+  // ─── OVER ──────────────────────────────────────────────────────────────────
+  if (room.phase === "over") {
+    const crewWon = room.winner === "crew";
+    return shell(<>
+      <div className={`victory ${crewWon?"victory-crewmate":"victory-impostor"}`} style={{textAlign:"center"}}>
+        <div className="victory-title" style={{fontSize:"1.6rem",fontWeight:900,fontFamily:"Orbitron,monospace"}}>
+          {crewWon ? "CREW WINS" : "IMPOSTOR WINS"}
         </div>
       </div>
-    </>
-  );
 
-  // GAME
-  if (screen==="game") {
-    const alivePlayers = room?.players?.filter(p=>p.alive)||[];
-    const voteMap      = room?.votes||{};
-    const voteCounts   = {};
-    Object.values(voteMap).forEach(v=>{ voteCounts[v]=(voteCounts[v]||0)+1; });
-
-    const isDiscuss = room?.phase==="discuss";
-    const isVote    = room?.phase==="vote";
-    const isMeeting = isDiscuss||isVote;
-
-    return (
-      <>
-        <style>{CSS}</style>
-        <Stars/>
-        {notification && <div className="notification">{notification}</div>}
-        <div className="app" style={{position:"relative",zIndex:1,gap:14,paddingTop:20,maxWidth:520}}>
-
-          {/* Header */}
-          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",width:"100%",maxWidth:520}}>
-            <div>
-              <div className="title" style={{fontSize:"1.2rem"}}>IMPOSTOR</div>
-              <div className="text-muted" style={{fontSize:".7rem"}}>ROOM: {roomCode}</div>
-            </div>
-            <div style={{textAlign:"right"}}>
-              <div style={{
-                fontFamily:"Orbitron,monospace",fontSize:".8rem",fontWeight:700,padding:"4px 12px",borderRadius:6,
-                background:isImpostor?"rgba(239,68,68,.15)":"rgba(34,197,94,.12)",
-                color:isImpostor?"var(--red)":"var(--green)",
-                border:`1px solid ${isImpostor?"rgba(239,68,68,.3)":"rgba(34,197,94,.3)"}`,
-              }}>
-                {isImpostor?"🔪 IMPOSTOR":"👨‍🚀 CREWMATE"}
-              </div>
-              {!myAlive && <div className="text-muted" style={{fontSize:".7rem",marginTop:4}}>👻 SPECTATING</div>}
-            </div>
-          </div>
-
-          {/* Phase banners */}
-          {isDiscuss && (
-            <div style={{display:"flex",alignItems:"center",gap:16,width:"100%",maxWidth:520,background:"var(--surface)",border:"1px solid var(--border)",borderRadius:10,padding:"12px 16px"}}>
-              <TimerRing seconds={discussTimer} total={45}/>
-              <div>
-                <div className="phase-banner phase-discuss" style={{marginBottom:4}}>💬 DISCUSSION PHASE</div>
-                <div className="text-muted text-sm">Discuss who the impostor might be.</div>
-              </div>
-            </div>
-          )}
-          {isVote    && <div className="phase-banner phase-vote"  style={{width:"100%",maxWidth:520}}>🗳️ VOTING PHASE — Cast your vote!</div>}
-          {!isMeeting&& <div className="phase-banner phase-night" style={{width:"100%",maxWidth:520}}>🛸 FREE ROAM — Complete tasks or call a meeting</div>}
-
-          {/* Task bar */}
-          {!isMeeting && (
-            <div className="tasks-bar" style={{width:"100%",maxWidth:520}}>
-              <div className="tasks-bar-label">TASK PROGRESS — {Math.round(taskPct)}%</div>
-              <div className="tasks-bar-track"><div className="tasks-bar-fill" style={{width:`${taskPct}%`}}/></div>
-            </div>
-          )}
-
-          {/* Voting */}
-          {isVote && myAlive && !hasVoted && (
-            <div className="card" style={{maxWidth:520}}>
-              <div className="card-title">VOTE — Who is the impostor?</div>
-              <div className="vote-grid">
-                {alivePlayers.filter(p=>p.id!==playerId).map(p=>(
-                  <div key={p.id} className={`vote-card ${voteTarget===p.id?"selected":""}`} onClick={()=>castVote(p.id)}>
-                    <div className="vote-emoji">{p.avatar}</div>
-                    <div className="vote-name">{p.name}</div>
-                    <div className="vote-count">{voteCounts[p.id]||0} votes</div>
-                  </div>
-                ))}
-                <div className={`vote-card ${voteTarget==="skip"?"selected":""}`} onClick={()=>castVote("skip")}>
-                  <div className="vote-emoji">⏭️</div>
-                  <div className="vote-name">Skip</div>
-                  <div className="vote-count">{voteCounts["skip"]||0} skips</div>
-                </div>
-              </div>
-            </div>
-          )}
-          {isVote && hasVoted && (
-            <div className="card text-center" style={{maxWidth:520}}>
-              <div style={{fontSize:"2rem",marginBottom:8}}>🗳️</div>
-              <div style={{fontFamily:"Orbitron,monospace",fontSize:".9rem",color:"var(--yellow)"}}>Vote cast!</div>
-              <div className="text-muted text-sm mt-2">
-                Waiting for others… ({Object.keys(voteMap).length}/{alivePlayers.length})
-              </div>
-            </div>
-          )}
-
-          {/* Player list */}
-          <div className="card" style={{maxWidth:520}}>
-            <div className="card-title">CREW — {alivePlayers.length} alive · {(room?.players?.length||0)-alivePlayers.length} dead</div>
-            <div className="player-list">
-              {room?.players?.map(p=>(
-                <div key={p.id} className="player-item" style={{opacity:p.alive?1:.5}}>
-                  <div className="player-avatar">{p.alive?p.avatar:"💀"}</div>
-                  <span className="player-name">{p.name}{p.id===playerId?" (you)":""}</span>
-                  {!p.alive && <span className="player-badge badge-dead">DEAD</span>}
-                  {p.alive && isVote && voteCounts[p.id]>0 && (
-                    <span className="player-badge" style={{background:"rgba(239,68,68,.15)",color:"var(--red)",border:"1px solid rgba(239,68,68,.3)"}}>
-                      {voteCounts[p.id]} 🗳️
-                    </span>
-                  )}
-                  {isImpostor && room?.roles?.[p.id]==="impostor" && p.id!==playerId && (
-                    <span style={{fontSize:".7rem",color:"var(--red)"}}>🔪</span>
-                  )}
-                  {isImpostor && myAlive && p.alive && p.id!==playerId && !isMeeting && (
-                    <button className="btn btn-danger btn-sm" onClick={()=>killPlayer(p.id)}>KILL</button>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Tasks */}
-          {!isImpostor && myTasks.length>0 && (
-            <div className="card" style={{maxWidth:520}}>
-              <div className="card-title">MY TASKS</div>
-              <div className="stack">
-                {myTasks.map(task=>(
-                  <div key={task} style={{display:"flex",alignItems:"center",gap:10}}>
-                    <div style={{
-                      width:20,height:20,borderRadius:4,flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center",
-                      border:`2px solid ${completedTasks.includes(task)?"var(--green)":"var(--border)"}`,
-                      background:completedTasks.includes(task)?"rgba(34,197,94,.2)":"transparent",
-                      color:"var(--green)",fontSize:".8rem",
-                    }}>{completedTasks.includes(task)?"✓":""}</div>
-                    <span className="text-sm" style={{
-                      flex:1,
-                      color:completedTasks.includes(task)?"var(--muted)":"var(--text)",
-                      textDecoration:completedTasks.includes(task)?"line-through":"none",
-                    }}>{task}</span>
-                    {!completedTasks.includes(task) && myAlive && (
-                      <button className="btn btn-ghost btn-sm" onClick={()=>completeTask(task)}>DO</button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Actions */}
-          {!isMeeting && myAlive && (
-            <div className="row" style={{maxWidth:520}}>
-              <button className="btn btn-ghost" onClick={callMeeting}>🚨 MEETING</button>
-              <button className="btn btn-ghost" onClick={leaveRoom}>← Leave</button>
-            </div>
-          )}
-
-          {/* Ship log */}
-          <div style={{width:"100%",maxWidth:520}}>
-            <div className="card-title" style={{marginBottom:8}}>SHIP LOG</div>
-            <div className="log-box">
-              {[...(room?.log||[])].reverse().map((entry,i)=>(
-                <div key={i} className={`log-entry ${
-                  entry.startsWith("☠️")||entry.startsWith("💀") ? "death"
-                  : entry.startsWith("🚨")||entry.startsWith("⚖️") ? "vote"
-                  : entry.startsWith("🎮")||entry.startsWith("✅") ? "win"
-                  : "system"}`}>
-                  {entry}
-                </div>
-              ))}
-            </div>
-          </div>
-
+      <div className="card">
+        <div className="card-title">THE WORDS</div>
+        <div className="reveal-line"><span className="tag-crew">CREW</span><span>{room.words?.civilian}</span></div>
+        <div className="reveal-line">
+          <span className="tag-imp">IMPOSTOR</span>
+          <span>{room.words?.impostor || "— no word —"}</span>
         </div>
-      </>
-    );
+        {room.guess && (
+          <div className="reveal-line">
+            <span className="text-muted">GUESSED</span><span>{room.guess}</span>
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <div className="card-title">WHO WAS WHO</div>
+        {players.map(p=>(
+          <div key={p.id} className="reveal-line">
+            <span>{p.avatar}</span>
+            <span style={{flex:1}}>{p.name}</span>
+            <span className={room.roles?.[p.id]==="impostor"?"tag-imp":"tag-crew"}>
+              {room.roles?.[p.id]==="impostor"?"IMPOSTOR":"CREW"}
+            </span>
+          </div>
+        ))}
+      </div>
+
+      <div className="card">
+        <div className="card-title">ALL HINTS</div>
+        {Array.from({length:room.totalRounds||1},(_,i)=>i+1).map(r=>(
+          <div key={r} style={{marginBottom:10}}>
+            <div className="text-muted" style={{fontSize:".7rem",letterSpacing:".14em",marginBottom:4}}>ROUND {r}</div>
+            {players.map(p=>(
+              <div key={p.id} className="hint-row">
+                <span className="hint-author">{p.avatar} {p.name}</span>
+                <span className="hint-text">{room.hints?.[r]?.[p.id] || "—"}</span>
+              </div>
+            ))}
+          </div>
+        ))}
+      </div>
+
+      {isHost
+        ? <button className="btn btn-success btn-full" onClick={playAgain} disabled={busy}>🔄 PLAY AGAIN</button>
+        : <div className="text-muted text-center pulse">Waiting for the host to restart…</div>}
+      <button className="btn btn-ghost btn-sm" onClick={leaveRoom}>← Leave Room</button>
+    </>);
   }
 
-  // VICTORY
-  if (screen==="victory") {
-    const winner   = room?.winner;
-    const isWinner = (winner==="impostor"&&isImpostor)||(winner==="crewmate"&&!isImpostor);
-    return (
-      <>
-        <style>{CSS}</style>
-        <Stars/>
-        <div className="app" style={{position:"relative",zIndex:1,justifyContent:"center",minHeight:"100vh"}}>
-          <div className={`card victory-screen victory-${winner}`} style={{maxWidth:420}}>
-            <div className="victory-icon">{winner==="impostor"?"🔪":"🚀"}</div>
-            <div className="victory-title">{winner==="impostor"?"IMPOSTORS WIN":"CREWMATES WIN"}</div>
-            <div style={{color:isWinner?"var(--yellow)":"var(--muted)",fontFamily:"Orbitron,monospace",fontSize:".9rem",marginBottom:24}}>
-              {isWinner?"🏆 Victory is yours!":"💀 Better luck next time"}
-            </div>
-            <div className="player-list mb-4">
-              {room?.players?.map(p=>(
-                <div key={p.id} className="player-item">
-                  <div className="player-avatar">{p.avatar}</div>
-                  <span className="player-name">{p.name}</span>
-                  <span className="player-badge" style={{
-                    background:room?.roles?.[p.id]==="impostor"?"rgba(239,68,68,.15)":"rgba(34,197,94,.12)",
-                    color:room?.roles?.[p.id]==="impostor"?"var(--red)":"var(--green)",
-                    border:`1px solid ${room?.roles?.[p.id]==="impostor"?"rgba(239,68,68,.3)":"rgba(34,197,94,.3)"}`,
-                  }}>
-                    {room?.roles?.[p.id]==="impostor"?"🔪 IMPOSTOR":"👨‍🚀 CREW"}
-                  </span>
-                </div>
-              ))}
-            </div>
-            <div className="row">
-              <button className="btn btn-primary" onClick={leaveRoom}>← Home</button>
-              {isHost && <button className="btn btn-success" onClick={startGame}>Play Again</button>}
-            </div>
-          </div>
-        </div>
-      </>
-    );
-  }
-
-  return null;
+  return shell(<div className="text-muted text-center pulse">Syncing…</div>);
 }
