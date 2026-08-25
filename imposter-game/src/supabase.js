@@ -1,51 +1,126 @@
 import { createClient } from '@supabase/supabase-js'
 
-const url  = import.meta.env.VITE_SUPABASE_URL
-const key  = import.meta.env.VITE_SUPABASE_ANON_KEY
+const url = import.meta.env.VITE_SUPABASE_URL
+const key = import.meta.env.VITE_SUPABASE_ANON_KEY
 
-if (!url || !key) {
-  throw new Error(
-    '⚠️  Missing Supabase env vars.\n' +
-    'Create a .env file with VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY'
-  )
+// Missing env vars used to throw at import time, which blanks the whole app with
+// only a console trace. Surface it as a normal error instead so the UI still renders.
+export const configError = !url
+  ? 'VITE_SUPABASE_URL is not set. Add it in Vercel → Settings → Environment Variables, then redeploy.'
+  : !key
+    ? 'VITE_SUPABASE_ANON_KEY is not set. Add it in Vercel → Settings → Environment Variables, then redeploy.'
+    : null
+
+if (configError) console.error('[supabase] ' + configError)
+
+export const supabase = configError
+  ? null
+  : createClient(url, key)
+
+// ── Error reporting ───────────────────────────────────────────────────────────
+// PostgREST hands back a real reason for every failure. Log all of it — the
+// `code` is what tells you whether the problem is grants, RLS, or the API key.
+
+function report(op, error) {
+  console.error(`[supabase] ${op} failed`, {
+    code: error?.code,
+    message: error?.message,
+    details: error?.details,
+    hint: error?.hint,
+  })
 }
 
-export const supabase = createClient(url, key)
+export function describeError(error) {
+  if (configError) return configError
+  if (!error) return 'Unknown error.'
+
+  switch (error.code) {
+    case '42501':
+      // 403. Either the anon role has no GRANT on the table, or RLS is on with
+      // no policy that permits this statement.
+      return 'Database denied the request (403). Run supabase/schema.sql in the Supabase SQL editor to grant the anon role access to public.rooms.'
+    case 'PGRST116':
+      return 'Room not found.'
+    case 'PGRST301':
+    case '401':
+      return 'Supabase rejected the API key (401). Check VITE_SUPABASE_ANON_KEY matches this project.'
+    case '42P01':
+      return 'Table public.rooms does not exist. Run supabase/schema.sql in the Supabase SQL editor.'
+    case '23505':
+      return 'That room code is already taken. Try again.'
+    default:
+      break
+  }
+
+  if (error.message?.includes('Failed to fetch')) {
+    return 'Could not reach Supabase. Check VITE_SUPABASE_URL and your network.'
+  }
+  return error.message || 'Unknown error.'
+}
 
 // ── Room helpers ──────────────────────────────────────────────────────────────
 
-export async function fetchRoom(code) {
+// Returns { state, error } so callers can tell "no such room" apart from
+// "permission denied" — a distinction the old boolean/null returns threw away.
+export async function fetchRoomResult(code) {
+  if (configError) return { state: null, error: { message: configError } }
+
   const { data, error } = await supabase
     .from('rooms')
     .select('state')
     .eq('code', code)
-    .single()
-  if (error) return null
-  return data.state
+    .maybeSingle()
+
+  if (error) {
+    report('fetchRoom', error)
+    return { state: null, error }
+  }
+  if (!data) return { state: null, error: { code: 'PGRST116', message: 'Room not found' } }
+  return { state: data.state, error: null }
+}
+
+export async function fetchRoom(code) {
+  const { state } = await fetchRoomResult(code)
+  return state
 }
 
 export async function createRoom(code, state) {
+  if (configError) return { ok: false, error: configError }
+
   const { error } = await supabase
     .from('rooms')
     .insert({ code, state })
-  return !error
+
+  if (error) {
+    report('createRoom', error)
+    return { ok: false, error: describeError(error) }
+  }
+  return { ok: true, error: null }
 }
 
 export async function updateRoom(code, state) {
+  if (configError) return false
+
   const { error } = await supabase
     .from('rooms')
     .update({ state })
     .eq('code', code)
+
+  if (error) report('updateRoom', error)
   return !error
 }
 
 export async function deleteRoom(code) {
-  await supabase.from('rooms').delete().eq('code', code)
+  if (configError) return
+  const { error } = await supabase.from('rooms').delete().eq('code', code)
+  if (error) report('deleteRoom', error)
 }
 
 // Subscribe to real-time changes for a room
 // Returns an unsubscribe function
 export function subscribeRoom(code, onUpdate) {
+  if (configError) return () => {}
+
   const channel = supabase
     .channel(`room:${code}`)
     .on(
@@ -53,7 +128,14 @@ export function subscribeRoom(code, onUpdate) {
       { event: 'UPDATE', schema: 'public', table: 'rooms', filter: `code=eq.${code}` },
       (payload) => onUpdate(payload.new.state)
     )
-    .subscribe()
+    .subscribe((status, err) => {
+      // Without this, a table missing from the supabase_realtime publication
+      // fails silently and the game just stops syncing between players.
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        console.error(`[supabase] realtime ${status} on room:${code}.`, err,
+          'Make sure public.rooms is in the supabase_realtime publication (see supabase/schema.sql).')
+      }
+    })
 
   return () => supabase.removeChannel(channel)
 }
