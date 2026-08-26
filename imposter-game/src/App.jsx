@@ -232,7 +232,26 @@ const CSS = `
 `;
 
 // ─── Constants ───────────────────────────────────────────────────────────────
-const AVATARS = ["👨‍🚀","👩‍🚀","🧑‍🚀","👽","🤖","🛸","🐱‍🚀","🦾","🧬","🌌"];
+// Room size. The ceiling is comfort, not capacity: every hint round waits for
+// the slowest player, so big rooms move at the pace of whoever is distracted.
+const MAX_PLAYERS = 20;
+const MIN_PLAYERS = 3;
+
+// At least MAX_PLAYERS entries so everyone can have a distinct one.
+const AVATARS = [
+  "👨‍🚀","👩‍🚀","🧑‍🚀","👽","🤖","🛸","🐱‍🚀","🦾","🧬","🌌",
+  "🪐","☄️","🌠","🔭","⭐","🌙","⚡","👾","🛰️","🌞","🦿","🧿","🔮","🎇",
+];
+
+// Avatars used to be picked at random, so a 10-player room almost always had
+// duplicates — which matters now that hints are attributed by avatar and name.
+const freeAvatar = (taken) => {
+  const unused = AVATARS.filter(a => !taken.includes(a));
+  return pick(unused.length ? unused : AVATARS);
+};
+
+// Roughly one impostor per six players: 1 up to 11, 2 up to 17, 3 beyond.
+const impostorCount = (n) => Math.max(1, Math.floor(n / 6));
 
 // Civilian word first, impostor's near-miss second. Close enough that the
 // impostor can bluff, far enough that a careless hint gives them away.
@@ -355,18 +374,29 @@ export default function App() {
     if (state.phase !== "lobby" && !state.players.some(p=>p.id===playerId)) {
       notify("That game already started!"); setLoading(false); return;
     }
-    if (state.players.length >= 10 && !state.players.some(p=>p.id===playerId)) {
+    if (state.players.length >= MAX_PLAYERS && !state.players.some(p=>p.id===playerId)) {
       notify("Room is full!"); setLoading(false); return;
     }
 
-    const me = { id:playerId, name:playerName.trim(), avatar:pick(AVATARS) };
+    const name = playerName.trim();
     const { ok, state:fresh, error:err2 } = await mutateRoom(code, (s)=>{
       if (s.players.some(p=>p.id===playerId)) return null;
-      s.players = [...s.players, me];
-      s.log = [...s.log, `👋 ${me.name} joined`];
+      // Re-check inside the swap: two people can pass the check above at once.
+      if (s.players.length >= MAX_PLAYERS) return null;
+      s.players = [...s.players, {
+        id: playerId, name,
+        avatar: freeAvatar(s.players.map(p=>p.avatar)),
+      }];
+      s.log = [...s.log, `👋 ${name} joined`];
       return s;
     });
     if (!ok) { notify(err2); setLoading(false); return; }
+    // The updater returns null when the room filled up between the check above
+    // and the swap, which reads as a successful no-op — so confirm we're really
+    // in the player list before showing someone a room they never joined.
+    if (!fresh.players.some(p=>p.id===playerId)) {
+      notify("Room is full!"); setLoading(false); return;
+    }
 
     setRoomCode(code); applyRoom(fresh); setJoined(true);
     setLoading(false);
@@ -385,10 +415,10 @@ export default function App() {
     setBusy(true);
     const { ok, error } = await mutateRoom(roomCode, (s)=>{
       if (s.host !== playerId || s.phase !== "lobby") return null;
-      if (s.players.length < 3) return null;
+      if (s.players.length < MIN_PLAYERS) return null;
 
       const [civilian, decoy] = pick(WORD_PAIRS);
-      const impCount = s.players.length >= 7 ? 2 : 1;
+      const impCount = impostorCount(s.players.length);
       const order    = shuffle(s.players);
       const roles    = {};
       order.forEach((p,i)=>{ roles[p.id] = i < impCount ? "impostor" : "crew"; });
@@ -601,7 +631,7 @@ export default function App() {
         </div>
 
         <div className="text-muted text-center" style={{maxWidth:340}}>
-          3–10 players · Everyone gets a word — the impostor's is wrong.
+          {MIN_PLAYERS}–{MAX_PLAYERS} players · Everyone gets a word — the impostor's is wrong.
           Drop hints, then vote out the faker.
         </div>
       </div>
@@ -621,7 +651,7 @@ export default function App() {
     </div>
 
     <div className="card">
-      <div className="card-title">PLAYERS — {players.length}/10</div>
+      <div className="card-title">PLAYERS — {players.length}/{MAX_PLAYERS}</div>
       <div className="player-list">
         {players.map(p=>(
           <div key={p.id} className="player-item">
@@ -657,8 +687,8 @@ export default function App() {
         </div>
         <hr className="divider"/>
         <button className="btn btn-success btn-full" onClick={startGame}
-          disabled={busy || players.length<3}>
-          🚀 START GAME{players.length<3?` (need ${3-players.length} more)`:""}
+          disabled={busy || players.length<MIN_PLAYERS}>
+          🚀 START GAME{players.length<MIN_PLAYERS?` (need ${MIN_PLAYERS-players.length} more)`:""}
         </button>
       </>) : (
         <div className="text-muted text-center mt-2 pulse">Waiting for host to start…</div>
@@ -689,7 +719,9 @@ export default function App() {
         <div className="text-muted text-center mt-2" style={{marginTop:14}}>
           {amImpostor && !room.words?.impostor
             ? "Blend in. Listen to the hints and fake it."
-            : "One player is holding a different word. Don't make it obvious."}
+            : impostorCount(players.length) === 1
+              ? "One player is holding a different word. Don't make it obvious."
+              : `${impostorCount(players.length)} players are holding a different word. Don't make it obvious.`}
         </div>
       </div>
 
