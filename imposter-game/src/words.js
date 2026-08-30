@@ -7,19 +7,43 @@
 //
 // So the seed word is random and the partner is looked up:
 //
-//   seed ──▶ Datamuse (rel_trg + ml) ──▶ filter ──▶ partner
+//   seed ──▶ Datamuse (two relations) ──▶ filter ──▶ partner
 //
 // Datamuse is free, needs no API key, and sends CORS headers, so the browser can
 // call it directly. Every hop is optional: if the network is slow or the shape
 // of a response is not what we expect, we fall back to the built-in pairs and
 // the game starts anyway. Nothing here is allowed to block a round.
+//
+// The pool this draws from is roughly (seeds × relation sets × top partners) —
+// a few thousand pairs, drawn fresh each round, with the room's recent words
+// excluded on top of that.
 
+// The only host this file talks to. Datamuse is free, needs no API key and no
+// account, and asks only that you stay under 100k requests a day — this makes
+// two per game *started*, by the host alone, so that ceiling is unreachable.
 const DATAMUSE = "https://api.datamuse.com/words";
-const RANDOM_WORD = "https://random-word-api.herokuapp.com/word";
 
 const REQUEST_MS = 2500;   // per request
 const BUDGET_MS = 5000;    // for the whole pair lookup
 const MIN_FREQ = 0.4;      // occurrences per million — below this nobody knows it
+
+// Which way to ask. Every set is queried as a pair and the results merged, so a
+// word both halves agree on scores highest.
+//
+//   rel_trg  words that show up near the seed in real text  (doctor -> nurse)
+//   ml       words that mean roughly the same               (couch -> sofa)
+//   rel_spc  more specific instances of it                  (bird -> eagle)
+//   rel_gen  the category it belongs to                     (eagle -> bird)
+//
+// Rotating between sets is where the variety comes from now. It costs nothing —
+// still two requests — but the same seed yields a different partner depending
+// on which way it was asked, which multiplies the pool without a second API.
+const RELATION_SETS = [
+  ["rel_trg", "ml"],
+  ["rel_trg", "ml"],        // twice: the most reliable pairing for this game
+  ["rel_trg", "rel_spc"],
+  ["ml", "rel_gen"],
+];
 
 // Seed nouns. Concrete, everyday, and easy to hint at without saying them.
 // These only start the lookup — the partner comes from the API — so ~200 seeds
@@ -143,50 +167,34 @@ function candidatesFrom(entries, seed, avoid) {
   return out;
 }
 
-// Ask Datamuse two different ways and merge.
-//
-//   rel_trg — words that show up near the seed in real text (doctor → nurse)
-//   ml      — words that mean roughly the same thing  (couch → sofa)
-//
-// A word both lists agree on is the sweet spot for this game: clearly in the
-// same world as the seed, but not a synonym you couldn't hint around.
+// Ask Datamuse two ways and merge. A word both halves agree on is the sweet
+// spot for this game: clearly in the same world as the seed, but not a synonym
+// you couldn't hint around.
 async function partnersFor(seed, avoid, signal) {
+  const [relA, relB] = pick(RELATION_SETS);
   const query = (rel) =>
     `${DATAMUSE}?${rel}=${encodeURIComponent(seed)}&max=25&md=fp`;
 
-  const [triggers, meansLike] = await Promise.all([
-    getJsonArray(query("rel_trg"), signal),
-    getJsonArray(query("ml"), signal),
+  const [first, second] = await Promise.all([
+    getJsonArray(query(relA), signal),
+    getJsonArray(query(relB), signal),
   ]);
-  if (!triggers && !meansLike) return [];
+  if (!first && !second) return [];
 
-  const fromTrg = candidatesFrom(triggers, seed, avoid);
-  const fromMl = candidatesFrom(meansLike, seed, avoid);
-  const mlWords = new Set(fromMl.map((c) => c.word));
+  const fromA = candidatesFrom(first, seed, avoid);
+  const fromB = candidatesFrom(second, seed, avoid);
+  const inB = new Set(fromB.map((c) => c.word));
 
   const merged = new Map();
-  for (const c of [...fromTrg, ...fromMl]) {
+  for (const c of [...fromA, ...fromB]) {
     const prev = merged.get(c.word);
     if (prev) { prev.noun = prev.noun || c.noun; continue; }
-    merged.set(c.word, { ...c, both: mlWords.has(c.word) });
+    merged.set(c.word, { ...c, both: inB.has(c.word) });
   }
 
   return [...merged.values()]
     .filter((c) => c.noun)                       // secret words should be things
     .sort((a, b) => (b.both - a.both) || (b.score - a.score));
-}
-
-// Random seed from an API rather than the built-in list. Purely for variety —
-// if it is down we just use SEEDS, so one failure disables it for the session
-// instead of costing every later round another timeout.
-let randomWordApiDown = false;
-
-async function apiSeed(signal) {
-  if (randomWordApiDown) return null;
-  const body = await getJsonArray(`${RANDOM_WORD}?number=12`, signal);
-  if (!body) { randomWordApiDown = true; return null; }
-  const usable = body.filter((w) => typeof w === "string" && isUsableWord(w));
-  return usable.length ? pick(usable) : null;
 }
 
 /**
@@ -206,14 +214,11 @@ export async function nextWordPair({ avoid = [], useApi = true } = {}) {
     try {
       // A seed can come back with nothing usable — an obscure API word, or a
       // seed whose partners are all too close. Try a few before giving up.
+      const fresh = SEEDS.filter((s) => !skip.has(s));
       for (let attempt = 0; attempt < 3; attempt++) {
         if (ctrl.signal.aborted) break;
 
-        const seed =
-          (attempt === 0 && Math.random() < 0.35 && (await apiSeed(ctrl.signal))) ||
-          pick(SEEDS.filter((s) => !skip.has(s))) ||
-          pick(SEEDS);
-
+        const seed = pick(fresh.length ? fresh : SEEDS);
         const partners = await partnersFor(seed, skip, ctrl.signal);
         if (!partners.length) continue;
 

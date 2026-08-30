@@ -27,10 +27,18 @@ The host picks the mode in the lobby.
 ## Where the words come from
 
 A random seed word is paired with a semantically close partner looked up from
-[Datamuse](https://www.datamuse.com/api/) — free, no API key, CORS-enabled, so
-the browser calls it directly. That's what keeps Coffee paired with Tea instead
-of with something unrelated, which would give the impostor away on the first
-hint.
+[Datamuse](https://www.datamuse.com/api/) — free, no API key, no account,
+CORS-enabled, so the browser calls it directly. That's what keeps Coffee paired
+with Tea instead of with something unrelated, which would give the impostor away
+on the first hint.
+
+Datamuse is the only external service this app uses, and it asks only that you
+stay under 100,000 requests a day. A round costs **two** requests, made by the
+host alone when the game starts — so a busy evening is a few dozen.
+
+Variety comes from rotating how the question is asked (`rel_trg`, `ml`,
+`rel_spc`, `rel_gen`) as well as which seed is used, so the same seed gives a
+different partner depending on the draw.
 
 Every hop is optional. If the API is slow, blocked, or returns something
 unexpected, the game falls back to 48 built-in pairs and starts anyway — the
