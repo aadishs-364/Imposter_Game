@@ -129,10 +129,24 @@ export async function createRoom(code, state) {
 // carrying the rev we read. A losing write changes no rows, so we re-read and
 // re-apply against the winner's state. `updater` gets a private copy and returns
 // the next state, or null to abort.
-export async function mutateRoom(code, updater, tries = 8) {
+export async function mutateRoom(code, updater, timeoutMs = 20000) {
   if (configError) return { ok: false, error: configError }
 
-  for (let attempt = 0; attempt < tries; attempt++) {
+  // Bounded by a deadline rather than an attempt count. When N players submit
+  // together only one write can win per round trip, so the unluckiest player
+  // needs on the order of N retries — a fixed cap silently drops their move as
+  // soon as the room outgrows it.
+  const deadline = Date.now() + timeoutMs
+  for (let attempt = 0; ; attempt++) {
+    if (attempt > 0 && Date.now() >= deadline) break
+    // Back off with jitter after a lost race. Everyone submits at once at the
+    // end of a hint round, and in a full room a fixed retry loop would just
+    // reproduce the same pile-up on every pass.
+    if (attempt > 0) {
+      const wait = Math.min(500, 20 * attempt) + Math.random() * 120
+      await new Promise(resolve => setTimeout(resolve, wait))
+    }
+
     const { data, error } = await supabase
       .from('rooms')
       .select('state')
@@ -169,22 +183,112 @@ export async function mutateRoom(code, updater, tries = 8) {
   return { ok: false, error: 'Room is busy — try that again.' }
 }
 
-export async function updateRoom(code, state) {
-  if (configError) return false
-
-  const { error } = await supabase
-    .from('rooms')
-    .update({ state })
-    .eq('code', code)
-
-  if (error) report('updateRoom', error)
-  return !error
-}
-
 export async function deleteRoom(code) {
   if (configError) return
+  // Events first: a room row that disappears while its events remain would
+  // leave orphans nothing ever cleans up.
+  const { error: eventsError } = await supabase.from('room_events').delete().eq('room_code', code)
+  if (eventsError) report('deleteRoom/events', eventsError)
   const { error } = await supabase.from('rooms').delete().eq('code', code)
   if (error) report('deleteRoom', error)
+}
+
+// ── Player events ─────────────────────────────────────────────────────────────
+// Everything a single player writes — joining, readying up, a hint, a vote —
+// is one row keyed by their own player_id, so two players writing at the same
+// moment touch different rows and neither has to retry. This is what makes big
+// rooms work: mutateRoom above is correct but serialises the whole room through
+// one jsonb cell, and at the end of a hint round *everybody* writes at once.
+//
+// Room-level state (phase, roles, words) still goes through mutateRoom. That is
+// one write per phase change instead of one per player.
+
+const EVENT_CONFLICT = 'room_code,round,player_id,kind'
+
+export async function fetchEvents(code) {
+  if (configError) return { events: [], error: { message: configError } }
+
+  const { data, error } = await supabase
+    .from('room_events')
+    .select('id, room_code, round, player_id, kind, value')
+    .eq('room_code', code)
+    .order('id', { ascending: true })
+
+  if (error) {
+    report('fetchEvents', error)
+    return { events: [], error }
+  }
+  return { events: data ?? [], error: null }
+}
+
+// Upsert, so re-submitting overwrites that player's own row rather than
+// failing on the unique constraint or piling up duplicates.
+export async function putEvent(code, { round = 0, playerId, kind, value = null }) {
+  if (configError) return { ok: false, error: configError }
+
+  const { data, error } = await supabase
+    .from('room_events')
+    .upsert(
+      { room_code: code, round, player_id: playerId, kind, value },
+      { onConflict: EVENT_CONFLICT },
+    )
+    .select('id, room_code, round, player_id, kind, value')
+
+  if (error) {
+    report(`putEvent/${kind}`, error)
+    return { ok: false, error: describeError(error) }
+  }
+  return { ok: true, event: data?.[0] ?? null, error: null }
+}
+
+// `kinds` limits the delete to those event types; omit it to remove everything
+// for the player (leaving) or the whole room (resetting between games).
+export async function deleteEvents(code, { playerId, kinds } = {}) {
+  if (configError) return { ok: false, error: configError }
+
+  let query = supabase.from('room_events').delete().eq('room_code', code)
+  if (playerId) query = query.eq('player_id', playerId)
+  if (kinds?.length) query = query.in('kind', kinds)
+
+  const { error } = await query
+  if (error) {
+    report('deleteEvents', error)
+    return { ok: false, error: describeError(error) }
+  }
+  return { ok: true, error: null }
+}
+
+// Realtime for the events table.
+//
+// Callers apply each payload to their local copy instead of refetching: a
+// hundred-player room produces a hundred inserts, and a refetch per insert per
+// client is ten thousand reads for one round. `onUpsert`/`onDelete` carry the
+// row, so the cost stays one message per event.
+//
+// DELETE only reports the primary key unless the table is REPLICA IDENTITY
+// FULL — and the `room_code` filter is matched against the old row, so without
+// it a leaving player never disappears for anyone else. schema.sql sets it.
+export function subscribeEvents(code, { onUpsert, onDelete }) {
+  if (configError) return () => {}
+
+  const channel = supabase
+    .channel(`room_events:${code}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'room_events', filter: `room_code=eq.${code}` },
+      (payload) => {
+        if (payload.eventType === 'DELETE') onDelete?.(payload.old)
+        else onUpsert?.(payload.new)
+      },
+    )
+    .subscribe((status, err) => {
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        console.error(`[supabase] realtime ${status} on room_events:${code}.`, err,
+          'Make sure public.room_events is in the supabase_realtime publication (see supabase/schema.sql).')
+      }
+    })
+
+  return () => supabase.removeChannel(channel)
 }
 
 // Subscribe to real-time changes for a room

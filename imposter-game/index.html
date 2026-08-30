@@ -2,9 +2,29 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+
+    <title>Impostor — the word game</title>
+    <meta name="description" content="Everyone gets the same secret word, except the impostor. Give hints, spot the faker, vote them out." />
+
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>imposter-game</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+
+    <!-- Colours the phone's status bar and the splash screen shown while it boots. -->
+    <meta name="theme-color" content="#080A14" />
+
+    <!-- iOS ignores the manifest: home-screen behaviour comes from these instead. -->
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Impostor" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+
+    <!-- Shared into a chat, which is how people will actually pass the room round. -->
+    <meta property="og:title" content="Impostor — the word game" />
+    <meta property="og:description" content="Everyone gets the same secret word, except the impostor. Give hints, spot the faker, vote them out." />
+    <meta property="og:image" content="/icons/icon-512.png" />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
   </head>
   <body>
     <div id="root"></div>

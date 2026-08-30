@@ -1,8 +1,15 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
   fetchRoom, fetchRoomResult, createRoom, mutateRoom, deleteRoom,
-  subscribeRoom, describeError, configError,
+  fetchEvents, putEvent, deleteEvents,
+  subscribeRoom, subscribeEvents, describeError, configError,
 } from "./supabase.js";
+import { nextWordPair } from "./words.js";
+import {
+  impostorCount, rosterFrom, seatIndex, readyFrom, hintsFrom, votesFrom,
+  tallyVotes, applyVerdict, nextAdvance,
+} from "./derive.js";
+import { useInstallPrompt } from "./pwa.js";
 
 // ─── Styles ─────────────────────────────────────────────────────────────────
 const CSS = `
@@ -63,8 +70,6 @@ const CSS = `
   }
   .btn-primary { background:var(--blue); color:white; }
   .btn-primary:hover { background:#2563EB; transform:translateY(-1px); box-shadow:0 4px 20px rgba(59,130,246,.4); }
-  .btn-danger  { background:var(--red);  color:white; }
-  .btn-danger:hover  { background:#DC2626; }
   .btn-success { background:var(--green); color:#0a1a0a; }
   .btn-success:hover { background:#16A34A; }
   .btn-ghost { background:transparent; border:1px solid var(--border); color:var(--text); }
@@ -79,10 +84,14 @@ const CSS = `
     background:var(--panel); border-radius:8px; border:1px solid var(--border);
   }
   .player-avatar { width:32px; height:32px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:1rem; flex-shrink:0; }
-  .player-name { flex:1; font-size:.9rem; }
+  .player-name { flex:1; font-size:.9rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .player-badge { font-size:.65rem; padding:2px 8px; border-radius:4px; letter-spacing:.1em; }
   .badge-host  { background:rgba(234,179,8,.2);  color:var(--yellow); border:1px solid rgba(234,179,8,.3); }
-  .badge-dead  { background:rgba(239,68,68,.15); color:var(--red);    border:1px solid rgba(239,68,68,.3); }
+
+  /* Rooms run to 100 players, so every roster is a scroll box, not a wall. */
+  .scroll-list { max-height:320px; overflow-y:auto; padding-right:4px; }
+  .scroll-list::-webkit-scrollbar { width:6px; }
+  .scroll-list::-webkit-scrollbar-thumb { background:var(--border); border-radius:3px; }
 
   .room-code {
     font-family:'Orbitron',monospace; font-size:2rem; font-weight:900; letter-spacing:.3em;
@@ -92,71 +101,11 @@ const CSS = `
   }
   .room-code:hover { background:rgba(234,179,8,.08); }
 
-  .role-reveal { text-align:center; padding:32px 24px; }
-  .role-card {
-    width:180px; height:240px; margin:0 auto 24px; border-radius:16px;
-    display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px;
-    animation:cardReveal .6s cubic-bezier(.34,1.56,.64,1) forwards;
-  }
-  @keyframes cardReveal { from{transform:scale(.5) rotateY(90deg);opacity:0} to{transform:scale(1) rotateY(0);opacity:1} }
-  .role-card.impostor { background:linear-gradient(135deg,#1a0505,#3d0a0a); border:2px solid var(--red);   box-shadow:0 0 40px rgba(239,68,68,.4); }
-  .role-card.crewmate { background:linear-gradient(135deg,#020d14,#041a2e); border:2px solid var(--green); box-shadow:0 0 40px rgba(34,197,94,.3); }
-  .role-icon  { font-size:4rem; }
-  .role-label { font-family:'Orbitron',monospace; font-weight:900; font-size:1.1rem; letter-spacing:.1em; }
-  .role-card.impostor .role-label { color:var(--red);   }
-  .role-card.crewmate .role-label { color:var(--green); }
-
-  .vote-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-  .vote-card {
-    background:var(--panel); border:2px solid var(--border); border-radius:10px;
-    padding:16px 12px; text-align:center; cursor:pointer; transition:all .2s;
-    display:flex; flex-direction:column; align-items:center; gap:8px;
-  }
-  .vote-card:hover:not(.voted) { border-color:var(--blue); transform:translateY(-2px); }
-  .vote-card.selected { border-color:var(--red); background:rgba(239,68,68,.1); }
-  .vote-emoji { font-size:1.8rem; }
-  .vote-name  { font-size:.8rem; }
-  .vote-count { font-size:.7rem; color:var(--muted); }
-
-  .timer-ring { position:relative; width:80px; height:80px; margin:0 auto; }
-  .timer-svg  { transform:rotate(-90deg); }
-  .timer-track { fill:none; stroke:var(--border); stroke-width:6; }
-  .timer-fill  { fill:none; stroke-width:6; stroke-linecap:round; transition:stroke-dashoffset 1s linear,stroke .3s; }
-  .timer-text  { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; font-family:'Orbitron',monospace; font-size:1.4rem; font-weight:900; }
-
-  .log-box {
-    background:var(--panel); border:1px solid var(--border); border-radius:8px;
-    height:180px; overflow-y:auto; padding:12px; font-size:.8rem; line-height:1.6;
-    display:flex; flex-direction:column; gap:4px;
-  }
-  .log-entry        { color:var(--muted); }
-  .log-entry.system { color:var(--blue);  }
-  .log-entry.death  { color:var(--red);   }
-  .log-entry.vote   { color:var(--yellow);}
-  .log-entry.win    { color:var(--green); font-weight:bold; }
-
-  .phase-banner { text-align:center; padding:8px 20px; border-radius:6px; font-family:'Orbitron',monospace; font-size:.75rem; font-weight:700; letter-spacing:.15em; margin-bottom:16px; }
-  .phase-discuss { background:rgba(59,130,246,.15); border:1px solid rgba(59,130,246,.3); color:var(--blue);   }
-  .phase-vote    { background:rgba(239,68,68,.12);  border:1px solid rgba(239,68,68,.3);  color:var(--red);    }
-  .phase-night   { background:rgba(168,85,247,.12); border:1px solid rgba(168,85,247,.3); color:var(--purple); }
-
-  .tasks-bar { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:12px; }
-  .tasks-bar-label { font-size:.7rem; color:var(--muted); margin-bottom:6px; }
-  .tasks-bar-track { background:var(--border); border-radius:4px; height:8px; overflow:hidden; }
-  .tasks-bar-fill  { background:linear-gradient(90deg,var(--green),#86EFAC); height:100%; border-radius:4px; transition:width .5s; }
-
-  .victory-screen { text-align:center; padding:40px 24px; animation:fadeIn .5s ease; }
-  @keyframes fadeIn { from{opacity:0;transform:translateY(20px)} to{opacity:1;transform:translateY(0)} }
-  .victory-icon  { font-size:5rem; margin-bottom:16px; }
-  .victory-title { font-family:'Orbitron',monospace; font-size:1.8rem; font-weight:900; margin-bottom:8px; }
-  .victory-impostor .victory-title { color:var(--red);   }
-  .victory-crewmate .victory-title { color:var(--green); }
-
   .notification {
     position:fixed; top:20px; left:50%; transform:translateX(-50%);
     background:var(--surface); border:1px solid var(--border); border-radius:8px;
-    padding:12px 20px; font-size:.85rem; z-index:100; white-space:nowrap;
-    animation:slideDown .3s ease, fadeOut .3s ease 2.7s forwards;
+    padding:12px 20px; font-size:.85rem; z-index:100; max-width:90vw; text-align:center;
+    animation:slideDown .3s ease, fadeOut .3s ease 2.9s forwards;
   }
   @keyframes slideDown { from{transform:translateX(-50%) translateY(-20px);opacity:0} to{transform:translateX(-50%) translateY(0);opacity:1} }
   @keyframes fadeOut   { to{opacity:0} }
@@ -167,8 +116,6 @@ const CSS = `
   .row > * { flex:1; }
   .text-center { text-align:center; }
   .text-muted  { color:var(--muted); font-size:.8rem; }
-  .text-sm     { font-size:.85rem; }
-  .mb-4 { margin-bottom:16px; }
   .mt-2 { margin-top:8px; }
   .pulse { animation:pulse 2s infinite; }
   @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.5} }
@@ -179,6 +126,7 @@ const CSS = `
     animation:spin .7s linear infinite; display:inline-block;
   }
   @keyframes spin { to{transform:rotate(360deg)} }
+
   .word-card {
     text-align:center; padding:28px 20px; border-radius:12px;
     background:linear-gradient(160deg,rgba(59,130,246,.12),rgba(139,92,246,.10));
@@ -193,6 +141,9 @@ const CSS = `
     font-family:Orbitron,monospace; font-weight:900; font-size:1.9rem;
     letter-spacing:.06em; word-break:break-word; line-height:1.2;
   }
+  /* Talk-it-out mode: the word is the entire screen, readable at arm's length. */
+  .word-value.huge { font-size:clamp(2.4rem,11vw,4rem); }
+
   .round-badge {
     display:inline-block; padding:4px 12px; border-radius:999px; font-size:.7rem;
     letter-spacing:.18em; background:rgba(99,102,241,.16);
@@ -203,9 +154,10 @@ const CSS = `
     border-bottom:1px solid var(--border);
   }
   .hint-row:last-child { border-bottom:none; }
-  .hint-author { font-size:.78rem; color:var(--muted); flex:0 0 34%; }
+  .hint-author { font-size:.78rem; color:var(--muted); flex:0 0 34%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .hint-text   { font-size:.95rem; font-weight:600; word-break:break-word; }
   .hint-pending { color:var(--muted); font-style:italic; font-weight:400; }
+
   .vote-option {
     display:flex; align-items:center; gap:10px; width:100%; text-align:left;
     padding:11px 13px; border-radius:9px; cursor:pointer;
@@ -216,60 +168,115 @@ const CSS = `
   .vote-option.selected { border-color:var(--blue); background:rgba(59,130,246,.12); }
   .vote-option:disabled { opacity:.55; cursor:default; }
   .vote-count { margin-left:auto; font-size:.75rem; color:var(--muted); }
+
   .setting-row {
     display:flex; align-items:center; justify-content:space-between; gap:12px;
     padding:9px 0; font-size:.85rem;
   }
-  .seg { display:flex; gap:6px; }
+  .seg { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
   .seg button {
     padding:5px 11px; border-radius:7px; font-size:.75rem; cursor:pointer;
     background:var(--surface); border:1px solid var(--border); color:var(--muted); font:inherit;
   }
   .seg button.on { border-color:var(--blue); color:#fff; background:rgba(59,130,246,.16); }
+
+  .mode-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .mode-card {
+    text-align:left; padding:13px 14px; border-radius:10px; cursor:pointer;
+    background:var(--panel); border:1px solid var(--border); color:inherit; font:inherit;
+    transition:border-color .15s, background .15s;
+  }
+  .mode-card:hover:not(:disabled) { border-color:rgba(99,102,241,.5); }
+  .mode-card.on { border-color:var(--blue); background:rgba(59,130,246,.12); }
+  .mode-card:disabled { opacity:.5; cursor:not-allowed; }
+  .mode-name { font-family:Orbitron,monospace; font-size:.75rem; font-weight:700; letter-spacing:.08em; margin-bottom:5px; }
+  .mode-desc { font-size:.72rem; color:var(--muted); line-height:1.45; }
+
+  .progress { background:var(--border); border-radius:4px; height:6px; overflow:hidden; margin-top:10px; }
+  .progress-fill { background:linear-gradient(90deg,var(--blue),var(--purple)); height:100%; transition:width .4s; }
+
+  .install-bar {
+    display:flex; align-items:center; gap:12px; width:100%; max-width:420px;
+    padding:12px 14px; border-radius:10px; font-size:.8rem;
+    background:var(--surface); border:1px solid var(--border);
+  }
+  .install-bar .grow { flex:1; line-height:1.45; }
+  .install-x {
+    background:none; border:none; color:var(--muted); cursor:pointer;
+    font-size:1.1rem; line-height:1; padding:4px 6px; flex:0 0 auto;
+  }
+  .install-x:hover { color:var(--text); }
+
   .reveal-line { display:flex; gap:8px; align-items:center; padding:7px 0; font-size:.88rem; }
   .tag-imp  { color:var(--red); font-weight:700; }
   .tag-crew { color:var(--green); font-weight:700; }
+  .victory-title { font-family:'Orbitron',monospace; font-size:1.8rem; font-weight:900; margin-bottom:8px; }
 `;
 
 // ─── Constants ───────────────────────────────────────────────────────────────
-const AVATARS = ["👨‍🚀","👩‍🚀","🧑‍🚀","👽","🤖","🛸","🐱‍🚀","🦾","🧬","🌌"];
+// Two ways to play, with very different ceilings.
+//
+// Typed hints make everyone wait for the slowest typist, so the limit is
+// patience, not the database. Talk-it-out mode has no typing at all: you join,
+// you read your word, and the hinting happens out loud in the room you are
+// standing in. Each player writes twice all game (join, vote), so it scales to
+// a crowd.
+const MODES = {
+  hints: {
+    label: "Typed hints",
+    blurb: "Everyone types a short hint each round, then votes.",
+    max: 30,
+  },
+  silent: {
+    label: "Talk it out",
+    blurb: "No typing. Read your word, say your hints out loud, then vote.",
+    max: 100,
+  },
+};
+const DEFAULT_MODE = "hints";
+const MIN_PLAYERS = 3;
+const modeOf = (room) => MODES[room?.settings?.mode] ? room.settings.mode : DEFAULT_MODE;
+const capOf = (mode) => MODES[mode]?.max ?? MODES[DEFAULT_MODE].max;
 
-// Civilian word first, impostor's near-miss second. Close enough that the
-// impostor can bluff, far enough that a careless hint gives them away.
-const WORD_PAIRS = [
-  ["Coffee","Tea"], ["Pizza","Burger"], ["Beach","Desert"], ["Winter","Autumn"],
-  ["Guitar","Violin"], ["Doctor","Nurse"], ["Train","Bus"], ["Moon","Sun"],
-  ["Cricket","Baseball"], ["Chess","Checkers"], ["River","Lake"], ["Painting","Sketch"],
-  ["Wedding","Birthday"], ["Library","Bookstore"], ["Mountain","Hill"], ["Rain","Snow"],
-  ["Bicycle","Motorcycle"], ["Cinema","Theatre"], ["Dream","Memory"], ["Castle","Palace"],
-  ["Soap","Shampoo"], ["Pencil","Pen"], ["Hotel","Hostel"], ["Island","Peninsula"],
-  ["Magician","Clown"], ["Piano","Keyboard"], ["Soup","Stew"], ["Mirror","Window"],
-  ["Diamond","Crystal"], ["Airport","Station"], ["Teacher","Coach"], ["Jungle","Forest"],
-  ["Volcano","Geyser"], ["Pirate","Sailor"], ["Ghost","Zombie"], ["Camera","Telescope"],
-  ["Butter","Cheese"], ["Wallet","Purse"], ["Storm","Breeze"], ["Robot","Alien"],
-  ["Honey","Syrup"], ["Candle","Lantern"], ["Puzzle","Riddle"], ["Bridge","Tunnel"],
-  ["Circus","Carnival"], ["Whisper","Shout"], ["Anchor","Compass"], ["Bakery","Cafe"],
+// Enough for a full typed-hints room to be unique. Talk-it-out rooms can run
+// past this and start cycling — names are what actually identify people there.
+const AVATARS = [
+  "👨‍🚀","👩‍🚀","🧑‍🚀","👽","🤖","🛸","🦾","🧬","🌌","🪐",
+  "☄️","🌠","🔭","⭐","🌙","⚡","👾","🛰️","🌞","🦿",
+  "🧿","🔮","🎇","🦊","🐼","🐨","🐯","🦁","🐸","🐵",
+  "🦉","🦄","🐝","🐳","🦋","🌵","🍄","🌻","🍁","🎈",
+  "🎨","🎭","🎸","🥁","🎺","🪄","🧭","⚓","🛎️","🔥",
+  "❄️","🌊","🍀","🎲","🃏","🎯","🏆","👑","💎","🕹️",
+  "📡","🧊","🪁","🎳",
 ];
 
-const genCode = () => Math.random().toString(36).slice(2,8).toUpperCase();
-const genId   = () => Math.random().toString(36).slice(2,10);
-const pick    = (arr) => arr[Math.floor(Math.random()*arr.length)];
-const shuffle = (arr) => [...arr].sort(()=>Math.random()-.5);
-const norm    = (s) => (s||"").trim().toLowerCase().replace(/[^a-z0-9]/g,"");
+// How many recent words to keep out of the next draw.
+const RECENT_MEMORY = 30;
+
+const genCode = () => Math.random().toString(36).slice(2, 8).toUpperCase();
+const genId   = () => Math.random().toString(36).slice(2, 10);
+const shuffle = (arr) => [...arr].sort(() => Math.random() - .5);
+const norm    = (s) => (s || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+
+// Shared empty object. Handing back a fresh `{}` for a round with no hints yet
+// would give every render a new identity, and the effect that advances the
+// phase would cancel its own timer before it ever fired.
+const NO_HINTS = {};
 
 // ─── Stars ───────────────────────────────────────────────────────────────────
 function Stars() {
-  const stars = Array.from({length:60},(_,i)=>({
-    id:i, size:Math.random()*2.5+.5,
-    top:Math.random()*100, left:Math.random()*100,
-    delay:Math.random()*5, dur:Math.random()*3+2,
-  }));
+  const stars = useMemo(() => Array.from({ length: 60 }, (_, i) => ({
+    id: i, size: Math.random() * 2.5 + .5,
+    top: Math.random() * 100, left: Math.random() * 100,
+    delay: Math.random() * 5, dur: Math.random() * 3 + 2,
+    opacity: Math.random() * .6 + .1,
+  })), []);
   return (
     <div className="stars">
-      {stars.map(s=>(
+      {stars.map(s => (
         <div key={s.id} className="star" style={{
-          width:s.size, height:s.size, top:`${s.top}%`, left:`${s.left}%`,
-          "--d":`${s.dur}s`, animationDelay:`${s.delay}s`, opacity:Math.random()*.6+.1,
+          width: s.size, height: s.size, top: `${s.top}%`, left: `${s.left}%`,
+          "--d": `${s.dur}s`, animationDelay: `${s.delay}s`, opacity: s.opacity,
         }}/>
       ))}
     </div>
@@ -278,73 +285,209 @@ function Stars() {
 
 // ─── App ─────────────────────────────────────────────────────────────────────
 export default function App() {
-  const [playerId]                    = useState(()=>genId());
-  const [playerName, setPlayerName]   = useState("");
-  const [joinCode,   setJoinCode]     = useState("");
-  const [roomCode,   setRoomCode]     = useState("");
-  const [room,       setRoom]         = useState(null);
-  const [joined,     setJoined]       = useState(false);
-  const [notification,setNotification]= useState(null);
-  const [loading,    setLoading]      = useState(false);
-  const [busy,       setBusy]         = useState(false);
-  const [hintText,   setHintText]     = useState("");
-  const [guessText,  setGuessText]    = useState("");
-  const roomRef = useRef(null);
+  const [playerId]                     = useState(() => genId());
+  const [playerName, setPlayerName]    = useState("");
+  const [joinCode,   setJoinCode]      = useState("");
+  const [roomCode,   setRoomCode]      = useState("");
+  const [room,       setRoom]          = useState(null);
+  const [events,     setEvents]        = useState([]);
+  const [joined,     setJoined]        = useState(false);
+  const [notification, setNotification]= useState(null);
+  const [loading,    setLoading]       = useState(false);
+  const [busy,       setBusy]          = useState(false);
+  const [hintText,   setHintText]      = useState("");
+  const [guessText,  setGuessText]     = useState("");
+  const [voteFilter, setVoteFilter]    = useState("");
+  const install = useInstallPrompt();
 
-  const notify = useCallback((msg)=>{
+  const roomRef      = useRef(null);
+  const eventsRef    = useRef(new Map());   // row id -> row
+  const pollSeqRef   = useRef(0);
+  const advancingRef = useRef("");
+  const countRef     = useRef(0);   // room size, for the poll's backoff
+
+  const notify = useCallback((msg) => {
     setNotification(msg);
-    setTimeout(()=>setNotification(null), 3200);
-  },[]);
+    setTimeout(() => setNotification(null), 3400);
+  }, []);
 
-  useEffect(()=>{ if (configError) notify(configError); },[notify]);
+  useEffect(() => { if (configError) notify(configError); }, [notify]);
 
-  // Only replace state when it actually changed, so the 2.5s safety poll below
-  // doesn't re-render (and fight input focus) on every tick.
-  const applyRoom = useCallback((next)=>{
+  // ── Local mirrors of the two tables ────────────────────────────────────────
+  const applyRoom = useCallback((next) => {
     if (!next) return;
     const prev = roomRef.current;
     if (prev && JSON.stringify(prev) === JSON.stringify(next)) return;
     roomRef.current = next;
     setRoom(next);
-  },[]);
+  }, []);
 
-  // Realtime, plus a slow poll as a fallback. Realtime needs public.rooms to be
-  // in the supabase_realtime publication; if that was missed the poll still
-  // keeps everyone in sync, just a beat slower.
-  useEffect(()=>{
+  const flushEvents = useCallback(() => {
+    setEvents([...eventsRef.current.values()].sort((a, b) => a.id - b.id));
+  }, []);
+
+  // Wholesale replace, from a poll or the initial load. The server is the truth;
+  // realtime deltas layer on top of this.
+  const replaceEvents = useCallback((rows) => {
+    eventsRef.current = new Map(rows.map(r => [r.id, r]));
+    flushEvents();
+  }, [flushEvents]);
+
+  const upsertEvent = useCallback((row) => {
+    if (!row?.id) return;
+    eventsRef.current.set(row.id, row);
+    flushEvents();
+  }, [flushEvents]);
+
+  const removeEvent = useCallback((row) => {
+    if (!row?.id) return;
+    if (eventsRef.current.delete(row.id)) flushEvents();
+  }, [flushEvents]);
+
+  // ── Sync ───────────────────────────────────────────────────────────────────
+  // Realtime carries the round-to-round traffic; the poll is a safety net for a
+  // dropped subscription.
+  //
+  // The two are separate effects on purpose. The poll's interval grows with the
+  // room — a hundred players polling every two seconds is fifty reads a second
+  // for no benefit — and if the subscriptions shared that dependency they would
+  // be torn down and rebuilt on every single join.
+  useEffect(() => {
     if (!joined || !roomCode) return;
-    const unsub = subscribeRoom(roomCode, applyRoom);
-    const poll  = setInterval(async ()=>{
-      const state = await fetchRoom(roomCode);
-      if (state) applyRoom(state);
-    }, 2500);
-    return ()=>{ unsub(); clearInterval(poll); };
-  },[joined, roomCode, applyRoom]);
+    const unsubRoom = subscribeRoom(roomCode, applyRoom);
+    const unsubEvents = subscribeEvents(roomCode, { onUpsert: upsertEvent, onDelete: removeEvent });
+    return () => { unsubRoom(); unsubEvents(); };
+  }, [joined, roomCode, applyRoom, upsertEvent, removeEvent]);
 
-  // Clear the hint box whenever the round moves on.
-  useEffect(()=>{ setHintText(""); },[room?.round, room?.phase]);
+  useEffect(() => {
+    if (!joined || !roomCode) return;
+    let stopped = false;
+
+    // Re-arms itself rather than using a fixed interval, so the delay can track
+    // the room size without the effect restarting — a restarting timer in a
+    // lobby that people are still joining would never actually fire.
+    const tick = async () => {
+      const seq = ++pollSeqRef.current;
+      const [state, { events: rows, error }] = await Promise.all([
+        fetchRoom(roomCode),
+        fetchEvents(roomCode),
+      ]);
+      // A slow response that lost its race would otherwise resurrect rows the
+      // newer answer already dropped.
+      if (stopped || seq !== pollSeqRef.current) return;
+      if (state) applyRoom(state);
+      if (!error) replaceEvents(rows);
+      schedule();
+    };
+
+    let timer;
+    const schedule = () => {
+      if (stopped) return;
+      timer = setTimeout(tick, Math.min(8000, 2200 + countRef.current * 60));
+    };
+    schedule();
+
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [joined, roomCode, applyRoom, replaceEvents]);
+
+  useEffect(() => { setHintText(""); }, [room?.round, room?.phase]);
+  useEffect(() => { setVoteFilter(""); }, [room?.phase]);
+
+  // ── Derived room view ──────────────────────────────────────────────────────
+  const players      = useMemo(() => rosterFrom(events, AVATARS), [events]);
+  const readySet     = useMemo(() => readyFrom(events), [events]);
+  const hintsByRound = useMemo(() => hintsFrom(events), [events]);
+  const votes        = useMemo(() => votesFrom(events), [events]);
+
+  useEffect(() => { countRef.current = players.length; }, [players.length]);
+
+  const mode      = modeOf(room);
+  const cap       = capOf(mode);
+  const isHost    = room?.host === playerId;
+  const myRole    = room?.roles?.[playerId];
+  const amImpostor = myRole === "impostor";
+  const roundKey  = String(room?.round ?? 1);
+  const roundHints = useMemo(
+    () => hintsByRound[roundKey] ?? NO_HINTS,
+    [hintsByRound, roundKey],
+  );
+  const iHinted   = Boolean(roundHints[playerId]);
+  const myVote    = votes[playerId];
+  const inRoom    = players.some(p => p.id === playerId);
+
+  const myWord = amImpostor
+    ? (room?.words?.impostor || "— NO WORD —")
+    : room?.words?.civilian;
+
+  // ── Phase advancement ──────────────────────────────────────────────────────
+  const advance = useMemo(
+    () => (inRoom
+      ? nextAdvance(room, { mode, players, readySet, hints: roundHints, votes })
+      : null),
+    [room, inRoom, players, mode, readySet, roundHints, votes],
+  );
+
+  // Each attempt runs once. Cleared on failure so a dropped write is retried,
+  // and reset whenever the phase moves so a second game can reuse the keys.
+  const advanceRef = useRef(null);
+  useEffect(() => { advanceRef.current = advance; });
+
+  useEffect(() => { advancingRef.current = ""; }, [room?.phase, room?.round]);
+
+  const advanceKey = advance?.key ?? "";
+  useEffect(() => {
+    if (!advanceKey) return;
+    // The host goes first; everyone else waits a jittered moment so a big room
+    // doesn't send a hundred redundant writes at the same instant. Whoever wins
+    // the swap, the rest read the new phase and stand down.
+    const delay = isHost ? 0 : 300 + Math.random() * Math.min(2500, players.length * 60);
+    const timer = setTimeout(async () => {
+      const step = advanceRef.current;
+      if (!step || advancingRef.current === step.key) return;
+      advancingRef.current = step.key;
+      const { ok } = await mutateRoom(roomCode, step.apply);
+      if (!ok) advancingRef.current = "";
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [advanceKey, isHost, players.length, roomCode]);
 
   // ── Create / join ──────────────────────────────────────────────────────────
   async function handleCreate() {
-    if (!playerName.trim()) { notify("Enter your name first!"); return; }
+    const name = playerName.trim();
+    if (!name) { notify("Enter your name first!"); return; }
     setLoading(true);
+
     const code = genCode();
-    const me   = { id:playerId, name:playerName.trim(), avatar:pick(AVATARS) };
     const state = {
-      code, host:playerId, players:[me], phase:"lobby",
-      settings:{ rounds:2, blankImpostor:false },
-      log:["🚀 Room created. Share the code!"],
+      code, host: playerId, phase: "lobby",
+      settings: { mode: DEFAULT_MODE, rounds: 2, blankImpostor: false, voting: true },
+      recent: [],
+      log: ["🚀 Room created. Share the code!"],
     };
+
     const { ok, error } = await createRoom(code, state);
     if (!ok) { notify(error); setLoading(false); return; }
-    setRoomCode(code); applyRoom({...state, rev:0}); setJoined(true);
+
+    const { ok: joinedOk, error: joinError } =
+      await putEvent(code, { playerId, kind: "join", value: name });
+    if (!joinedOk) {
+      await deleteRoom(code);           // don't strand an empty room nobody can enter
+      notify(joinError);
+      setLoading(false);
+      return;
+    }
+
+    const { events: rows } = await fetchEvents(code);
+    setRoomCode(code);
+    applyRoom({ ...state, rev: 0 });
+    replaceEvents(rows);
+    setJoined(true);
     setLoading(false);
   }
 
   async function handleJoin() {
-    if (!playerName.trim()) { notify("Enter your name first!"); return; }
-    if (!joinCode.trim())   { notify("Enter a room code!");     return; }
     const code = joinCode.trim().toUpperCase();
+    if (!code) { notify("Enter a room code!"); return; }
     setLoading(true);
 
     const { state, error } = await fetchRoomResult(code);
@@ -352,77 +495,139 @@ export default function App() {
       notify(error?.code === "PGRST116" ? "Room not found!" : describeError(error));
       setLoading(false); return;
     }
-    if (state.phase !== "lobby" && !state.players.some(p=>p.id===playerId)) {
+
+    // Talk-it-out rooms are meant to fill up fast in person, so a name is
+    // optional there — you get "Player 12" and can start reading your word.
+    const roomMode = modeOf(state);
+    const name = playerName.trim();
+    if (!name && roomMode !== "silent") {
+      notify("Enter your name first!"); setLoading(false); return;
+    }
+
+    const { events: before } = await fetchEvents(code);
+    const alreadyIn = before.some(e => e.kind === "join" && e.player_id === playerId);
+
+    if (state.phase !== "lobby" && !alreadyIn) {
       notify("That game already started!"); setLoading(false); return;
     }
-    if (state.players.length >= 10 && !state.players.some(p=>p.id===playerId)) {
+
+    const { ok, error: writeError } = await putEvent(code, { playerId, kind: "join", value: name });
+    if (!ok) { notify(writeError); setLoading(false); return; }
+
+    // Capacity is checked after the write, not before. Joins no longer go
+    // through a compare-and-swap — that is the point, it's what makes them
+    // cheap — so two people can pass a "room is full?" test at the same
+    // instant. Instead everybody re-reads and agrees on join order by database
+    // id, and anyone past the cap withdraws. Deterministic: every client picks
+    // the same first `cap` players.
+    const { events: after } = await fetchEvents(code);
+    const seat = seatIndex(after, playerId);
+    if (seat < 0 || seat >= capOf(roomMode)) {
+      await deleteEvents(code, { playerId });
       notify("Room is full!"); setLoading(false); return;
     }
 
-    const me = { id:playerId, name:playerName.trim(), avatar:pick(AVATARS) };
-    const { ok, state:fresh, error:err2 } = await mutateRoom(code, (s)=>{
-      if (s.players.some(p=>p.id===playerId)) return null;
-      s.players = [...s.players, me];
-      s.log = [...s.log, `👋 ${me.name} joined`];
-      return s;
-    });
-    if (!ok) { notify(err2); setLoading(false); return; }
-
-    setRoomCode(code); applyRoom(fresh); setJoined(true);
+    setRoomCode(code);
+    applyRoom(state);
+    replaceEvents(after);
+    setJoined(true);
     setLoading(false);
   }
 
-  // ── Host: settings + start ─────────────────────────────────────────────────
+  // ── Host controls ──────────────────────────────────────────────────────────
   async function setSetting(patch) {
-    await mutateRoom(roomCode, (s)=>{
+    await mutateRoom(roomCode, (s) => {
       if (s.host !== playerId || s.phase !== "lobby") return null;
-      s.settings = {...s.settings, ...patch};
-      return s;
+      return { ...s, settings: { ...s.settings, ...patch } };
     });
   }
 
   async function startGame() {
+    if (players.length < MIN_PLAYERS) {
+      notify(`Need at least ${MIN_PLAYERS} players!`); return;
+    }
     setBusy(true);
-    const { ok, error } = await mutateRoom(roomCode, (s)=>{
+
+    // The word lookup is a network call, so it happens before the swap — the
+    // updater has to stay synchronous, and it can be retried.
+    const { civilian, impostor, source } = await nextWordPair({
+      avoid: room?.recent ?? [],
+      useApi: room?.settings?.freshWords !== false,
+    });
+
+    const roster = players;
+    const { ok, error } = await mutateRoom(roomCode, (s) => {
       if (s.host !== playerId || s.phase !== "lobby") return null;
-      if (s.players.length < 3) return null;
 
-      const [civilian, decoy] = pick(WORD_PAIRS);
-      const impCount = s.players.length >= 7 ? 2 : 1;
-      const order    = shuffle(s.players);
-      const roles    = {};
-      order.forEach((p,i)=>{ roles[p.id] = i < impCount ? "impostor" : "crew"; });
+      const impCount = impostorCount(roster.length);
+      const roles = {};
+      shuffle(roster).forEach((p, i) => { roles[p.id] = i < impCount ? "impostor" : "crew"; });
 
-      const rounds = s.settings?.rounds ?? 2;
-      const hints  = {};
-      for (let r=1; r<=rounds; r++) hints[r] = {};
+      const silent = modeOf(s) === "silent";
+      const rounds = silent ? 0 : (s.settings?.rounds ?? 2);
 
       return {
         ...s,
-        phase:"reveal", roles, hints, ready:{}, votes:{},
-        round:1, totalRounds:rounds,
-        words:{ civilian, impostor: s.settings?.blankImpostor ? null : decoy },
-        ejected:null, guess:null, winner:null,
-        log:[...s.log, "🎬 Words dealt — check yours!"],
+        phase: "reveal", roles,
+        round: 1, totalRounds: rounds,
+        words: { civilian, impostor: s.settings?.blankImpostor ? null : impostor },
+        recent: [civilian, ...(s.recent ?? [])].slice(0, RECENT_MEMORY),
+        ejected: null, guess: null, winner: null,
+        log: [...(s.log ?? []), "🎬 Words dealt — check yours!"],
       };
     });
+
     setBusy(false);
-    if (!ok && error) notify(error);
-    else if (room && room.players.length < 3) notify("Need at least 3 players!");
+    if (!ok) notify(error);
+    else if (source === "local") {
+      // Worth surfacing: it means the word API was unreachable, so the pool is
+      // the built-in one until the network recovers.
+      console.info("[words] used the built-in pairs — the word API was unreachable");
+    }
   }
 
-  // ── Ready → hints ──────────────────────────────────────────────────────────
-  async function markReady() {
+  // Talk-it-out mode has nothing to wait for, so the host drives the pace.
+  async function hostSetPhase(from, to, line) {
     setBusy(true);
-    await mutateRoom(roomCode, (s)=>{
-      if (s.phase !== "reveal") return null;
-      s.ready = {...(s.ready||{}), [playerId]:true};
-      if (s.players.every(p=>s.ready[p.id])) {
-        s.phase = "hint";
-        s.log = [...s.log, "✍️ Round 1 — give your hint"];
-      }
+    await mutateRoom(roomCode, (s) => {
+      if (s.host !== playerId || s.phase !== from) return null;
+      s.phase = to;
+      if (line) s.log = [...(s.log ?? []), line];
       return s;
     });
+    setBusy(false);
+  }
+
+  // Escape hatch for a room where somebody wandered off mid-round. Without it a
+  // single absentee freezes everyone.
+  async function hostForceVote() {
+    setBusy(true);
+    await mutateRoom(roomCode, (s) => {
+      if (s.host !== playerId || s.phase !== "hint") return null;
+      s.phase = "vote";
+      s.log = [...(s.log ?? []), "🗳️ Host opened the vote early"];
+      return s;
+    });
+    setBusy(false);
+  }
+
+  async function hostCloseVote() {
+    const result = tallyVotes(votes, players);
+    if (!result.ejected) { notify("No clear majority yet."); return; }
+    setBusy(true);
+    const roster = players;
+    await mutateRoom(roomCode, (s) => {
+      if (s.host !== playerId) return null;
+      return applyVerdict(s, result, roster);
+    });
+    setBusy(false);
+  }
+
+  // ── Player actions ─────────────────────────────────────────────────────────
+  async function markReady() {
+    setBusy(true);
+    const { ok, event, error } = await putEvent(roomCode, { playerId, kind: "ready", value: "1" });
+    if (ok && event) upsertEvent(event); else if (!ok) notify(error);
     setBusy(false);
   }
 
@@ -431,62 +636,19 @@ export default function App() {
     if (!text) { notify("Type a hint first!"); return; }
     if (text.split(/\s+/).length > 3) { notify("Keep it to 3 words or fewer!"); return; }
     setBusy(true);
-    const { ok, error } = await mutateRoom(roomCode, (s)=>{
-      if (s.phase !== "hint") return null;
-      const r = String(s.round);
-      s.hints = {...s.hints, [r]: {...(s.hints?.[r]||{}), [playerId]: text}};
-      if (s.players.every(p=>s.hints[r][p.id])) {
-        if (s.round < s.totalRounds) {
-          s.round += 1;
-          s.log = [...s.log, `✍️ Round ${s.round} — give your hint`];
-        } else {
-          s.phase = "vote";
-          s.log = [...s.log, "🗳️ All hints in — vote for the impostor!"];
-        }
-      }
-      return s;
+    const { ok, event, error } = await putEvent(roomCode, {
+      round: room.round, playerId, kind: "hint", value: text,
     });
+    if (ok && event) upsertEvent(event); else if (!ok) notify(error);
     setBusy(false);
-    if (!ok) notify(error);
   }
 
-  // ── Voting ─────────────────────────────────────────────────────────────────
   async function castVote(targetId) {
     setBusy(true);
-    await mutateRoom(roomCode, (s)=>{
-      if (s.phase !== "vote" || s.votes?.[playerId]) return null;
-      s.votes = {...(s.votes||{}), [playerId]:targetId};
-
-      if (!s.players.every(p=>s.votes[p.id])) return s;
-
-      const tally = {};
-      Object.values(s.votes).forEach(v=>{ tally[v] = (tally[v]||0)+1; });
-      const ranked = Object.entries(tally).sort((a,b)=>b[1]-a[1]);
-      const [topId, topCount] = ranked[0];
-      const tied = ranked.filter(([,c])=>c===topCount).length > 1;
-
-      if (tied) {
-        s.ejected = null;
-        s.winner  = "impostor";
-        s.phase   = "over";
-        s.log = [...s.log, "⚖️ Tied vote — the impostor walks free!"];
-        return s;
-      }
-
-      s.ejected = topId;
-      const who = s.players.find(p=>p.id===topId);
-      s.log = [...s.log, `⚖️ ${who?.name} was voted out (${topCount})`];
-
-      if (s.roles[topId] === "impostor") {
-        // Caught — but the impostor gets one shot at stealing it back.
-        s.phase = "guess";
-        s.log = [...s.log, "🎯 Caught! One guess at the real word…"];
-      } else {
-        s.winner = "impostor";
-        s.phase  = "over";
-      }
-      return s;
+    const { ok, event, error } = await putEvent(roomCode, {
+      playerId, kind: "vote", value: targetId,
     });
+    if (ok && event) upsertEvent(event); else if (!ok) notify(error);
     setBusy(false);
   }
 
@@ -494,71 +656,99 @@ export default function App() {
     const text = guessText.trim();
     if (!text) { notify("Type your guess!"); return; }
     setBusy(true);
-    await mutateRoom(roomCode, (s)=>{
+    await mutateRoom(roomCode, (s) => {
       if (s.phase !== "guess") return null;
-      const right = norm(text) === norm(s.words.civilian);
-      s.guess  = text;
+      const right = norm(text) === norm(s.words?.civilian);
+      s.guess = text;
       s.winner = right ? "impostor" : "crew";
-      s.phase  = "over";
-      s.log = [...s.log, right ? "🎯 Guessed it — impostor steals the win!" : "🛡️ Wrong guess — crew wins!"];
+      s.phase = "over";
+      s.log = [...(s.log ?? []),
+        right ? "🎯 Guessed it — impostor steals the win!" : "🛡️ Wrong guess — crew wins!"];
       return s;
     });
     setBusy(false);
     setGuessText("");
   }
 
-  // ── Play again / leave ─────────────────────────────────────────────────────
   async function playAgain() {
     setBusy(true);
-    await mutateRoom(roomCode, (s)=>{
+    // Clear the round's events but keep everyone seated.
+    await deleteEvents(roomCode, { kinds: ["ready", "hint", "vote"] });
+    await mutateRoom(roomCode, (s) => {
       if (s.host !== playerId) return null;
       return {
-        ...s, phase:"lobby", roles:{}, hints:{}, ready:{}, votes:{},
-        round:1, words:null, ejected:null, guess:null, winner:null,
-        log:["🔄 New round — waiting for the host"],
+        ...s, phase: "lobby", roles: {},
+        round: 1, words: null, ejected: null, guess: null, winner: null,
+        log: ["🔄 New round — waiting for the host"],
       };
     });
+    const { events: rows } = await fetchEvents(roomCode);
+    replaceEvents(rows);
     setBusy(false);
   }
 
   async function leaveRoom() {
     if (roomCode) {
-      const state = await fetchRoom(roomCode);
-      if (state) {
-        const remaining = state.players.filter(p=>p.id!==playerId);
-        if (remaining.length === 0) await deleteRoom(roomCode);
-        else await mutateRoom(roomCode, (s)=>{
-          s.players = s.players.filter(p=>p.id!==playerId);
-          if (s.players.length === 0) return null;
-          if (s.host === playerId) s.host = s.players[0].id;
-          s.log = [...s.log, "👋 A player left"];
-          // Don't strand everyone mid-round waiting on someone who left.
-          if (s.phase !== "lobby" && s.phase !== "over") { s.phase = "lobby"; s.winner = null; }
+      await deleteEvents(roomCode, { playerId });
+      const { events: rest } = await fetchEvents(roomCode);
+      const remaining = rest.filter(e => e.kind === "join");
+
+      if (remaining.length === 0) {
+        await deleteRoom(roomCode);
+      } else {
+        await mutateRoom(roomCode, (s) => {
+          // Hand the room over rather than leaving it hostless.
+          if (s.host !== playerId) return null;
+          s.host = remaining[0].player_id;
+          s.log = [...(s.log ?? []), "👋 The host left — you're in charge now"];
           return s;
         });
       }
     }
     roomRef.current = null;
-    setJoined(false); setRoom(null); setRoomCode(""); setHintText(""); setGuessText("");
+    eventsRef.current = new Map();
+    advancingRef.current = "";
+    setJoined(false); setRoom(null); setEvents([]); setRoomCode("");
+    setHintText(""); setGuessText("");
   }
 
-  // ─── Derived ───────────────────────────────────────────────────────────────
-  const isHost    = room?.host === playerId;
-  const myRole    = room?.roles?.[playerId];
-  const amImpostor= myRole === "impostor";
-  const players   = room?.players || [];
-  const roundKey  = String(room?.round ?? 1);
-  const roundHints= room?.hints?.[roundKey] || {};
-  const iHinted   = Boolean(roundHints[playerId]);
-  const myVote    = room?.votes?.[playerId];
-  const shell = (body)=>(
+  // ─── Chrome ────────────────────────────────────────────────────────────────
+  const shell = (body) => (
     <>
       <style>{CSS}</style>
       <Stars/>
       {notification && <div className="notification">{notification}</div>}
-      <div className="app" style={{position:"relative",zIndex:1,gap:16,paddingTop:40}}>{body}</div>
+      <div className="app" style={{ position: "relative", zIndex: 1, gap: 16, paddingTop: 40 }}>{body}</div>
     </>
   );
+
+  const roster = (extra) => (
+    <div className="player-list scroll-list">
+      {players.map(p => (
+        <div key={p.id} className="player-item">
+          <div className="player-avatar">{p.avatar}</div>
+          <span className="player-name">{p.name}</span>
+          {extra?.(p)}
+          {p.id === room.host && <span className="player-badge badge-host">HOST</span>}
+          {p.id === playerId && p.id !== room.host && (
+            <span className="player-badge" style={{ background: "rgba(59,130,246,.15)", color: "var(--blue)", border: "1px solid rgba(59,130,246,.3)" }}>YOU</span>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+
+  const hintTable = (upto) => Array.from({ length: upto }, (_, i) => i + 1).map(r => (
+    <div key={r} style={{ marginBottom: 10 }}>
+      <div className="text-muted" style={{ fontSize: ".7rem", letterSpacing: ".14em", marginBottom: 4 }}>ROUND {r}</div>
+      {players.map(p => (
+        <div key={p.id} className="hint-row">
+          <span className="hint-author">{p.avatar} {p.name}</span>
+          <span className="hint-text">{hintsByRound[r]?.[p.id] || "—"}</span>
+        </div>
+      ))}
+    </div>
+  ));
 
   // ─── HOME ──────────────────────────────────────────────────────────────────
   if (!joined || !room) return (
@@ -566,43 +756,61 @@ export default function App() {
       <style>{CSS}</style>
       <Stars/>
       {notification && <div className="notification">{notification}</div>}
-      <div className="app" style={{position:"relative",zIndex:1,gap:24,paddingTop:60,justifyContent:"center",minHeight:"100vh"}}>
-        <div style={{textAlign:"center",marginBottom:8}}>
+      <div className="app" style={{ position: "relative", zIndex: 1, gap: 24, paddingTop: 60, justifyContent: "center", minHeight: "100vh" }}>
+        <div style={{ textAlign: "center", marginBottom: 8 }}>
           <div className="title">IMPOSTOR</div>
-          <div className="subtitle" style={{marginTop:8}}>ONE OF YOU HAS THE WRONG WORD</div>
+          <div className="subtitle" style={{ marginTop: 8 }}>ONE OF YOU HAS THE WRONG WORD</div>
         </div>
 
-        <div className="card" style={{maxWidth:420}}>
+        <div className="card" style={{ maxWidth: 420 }}>
           <div className="card-title">IDENTIFY YOURSELF</div>
           <div className="stack">
             <input className="input" placeholder="Your name, crewmate…" value={playerName}
-              onChange={e=>setPlayerName(e.target.value)} maxLength={16}
-              onKeyDown={e=>e.key==="Enter"&&handleCreate()}/>
+              onChange={e => setPlayerName(e.target.value)} maxLength={16}
+              onKeyDown={e => e.key === "Enter" && handleCreate()}/>
 
             <button className="btn btn-primary btn-full" onClick={handleCreate} disabled={loading}>
               {loading ? <span className="spinner"/> : "🚀 CREATE ROOM"}
             </button>
 
-            <div style={{display:"flex",alignItems:"center",gap:12,color:"var(--muted)",fontSize:".75rem"}}>
-              <div style={{flex:1,borderTop:"1px solid var(--border)"}}/>OR JOIN
-              <div style={{flex:1,borderTop:"1px solid var(--border)"}}/>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, color: "var(--muted)", fontSize: ".75rem" }}>
+              <div style={{ flex: 1, borderTop: "1px solid var(--border)" }}/>OR JOIN
+              <div style={{ flex: 1, borderTop: "1px solid var(--border)" }}/>
             </div>
 
             <div className="row">
               <input className="input" placeholder="ROOM CODE" value={joinCode}
-                onChange={e=>setJoinCode(e.target.value.toUpperCase())} maxLength={6}
-                style={{textTransform:"uppercase",letterSpacing:".2em",fontFamily:"Orbitron,monospace"}}
-                onKeyDown={e=>e.key==="Enter"&&handleJoin()}/>
-              <button className="btn btn-ghost" style={{flex:"0 0 auto",padding:"0 20px"}} onClick={handleJoin} disabled={loading}>
-                {loading?<span className="spinner"/>:"JOIN"}
+                onChange={e => setJoinCode(e.target.value.toUpperCase())} maxLength={6}
+                style={{ textTransform: "uppercase", letterSpacing: ".2em", fontFamily: "Orbitron,monospace" }}
+                onKeyDown={e => e.key === "Enter" && handleJoin()}/>
+              <button className="btn btn-ghost" style={{ flex: "0 0 auto", padding: "0 20px" }} onClick={handleJoin} disabled={loading}>
+                {loading ? <span className="spinner"/> : "JOIN"}
               </button>
             </div>
           </div>
         </div>
 
-        <div className="text-muted text-center" style={{maxWidth:340}}>
-          3–10 players · Everyone gets a word — the impostor's is wrong.
-          Drop hints, then vote out the faker.
+        {/* Only offered on the way in — never on top of a game in progress. */}
+        {install.mode === "prompt" && (
+          <div className="install-bar">
+            <span className="grow">Add Impostor to your home screen for one-tap games.</span>
+            <button className="btn btn-primary btn-sm" onClick={install.promptInstall}>Install</button>
+            <button className="install-x" onClick={install.dismiss} aria-label="Dismiss">×</button>
+          </div>
+        )}
+        {install.mode === "ios" && (
+          <div className="install-bar">
+            <span className="grow">
+              Add to your home screen: tap <strong>Share</strong> below, then
+              <strong> Add to Home Screen</strong>.
+            </span>
+            <button className="install-x" onClick={install.dismiss} aria-label="Dismiss">×</button>
+          </div>
+        )}
+
+        <div className="text-muted text-center" style={{ maxWidth: 340 }}>
+          {MIN_PLAYERS}–{MODES.silent.max} players · Everyone gets a word — the impostor's is
+          wrong. Drop hints, then vote out the faker.
         </div>
       </div>
     </>
@@ -610,55 +818,81 @@ export default function App() {
 
   // ─── LOBBY ─────────────────────────────────────────────────────────────────
   if (room.phase === "lobby") return shell(<>
-    <div className="title" style={{fontSize:"1.5rem"}}>IMPOSTOR</div>
+    <div className="title" style={{ fontSize: "1.5rem" }}>IMPOSTOR</div>
 
     <div className="card">
       <div className="card-title">ROOM CODE — SHARE THIS</div>
-      <div className="room-code" onClick={()=>{navigator.clipboard?.writeText(roomCode); notify("📋 Copied!");}}>
+      <div className="room-code" onClick={() => { navigator.clipboard?.writeText(roomCode); notify("📋 Copied!"); }}>
         {roomCode}
       </div>
       <div className="text-muted text-center mt-2">Click to copy · Friends open the app and enter this code</div>
     </div>
 
     <div className="card">
-      <div className="card-title">PLAYERS — {players.length}/10</div>
-      <div className="player-list">
-        {players.map(p=>(
-          <div key={p.id} className="player-item">
-            <div className="player-avatar">{p.avatar}</div>
-            <span className="player-name">{p.name}</span>
-            {p.id===room.host && <span className="player-badge badge-host">HOST</span>}
-            {p.id===playerId && p.id!==room.host && (
-              <span className="player-badge" style={{background:"rgba(59,130,246,.15)",color:"var(--blue)",border:"1px solid rgba(59,130,246,.3)"}}>YOU</span>
-            )}
-          </div>
-        ))}
-      </div>
+      <div className="card-title">PLAYERS — {players.length}/{cap}</div>
+      {roster()}
 
       {isHost ? (<>
         <hr className="divider"/>
-        <div className="setting-row">
-          <span>Hint rounds</span>
-          <div className="seg">
-            {[1,2,3].map(n=>(
-              <button key={n} className={room.settings?.rounds===n?"on":""}
-                onClick={()=>setSetting({rounds:n})}>{n}</button>
-            ))}
-          </div>
+
+        <div className="text-muted" style={{ fontSize: ".7rem", letterSpacing: ".14em", marginBottom: 8 }}>HOW YOU PLAY</div>
+        <div className="mode-grid">
+          {Object.entries(MODES).map(([key, m]) => (
+            <button key={key} className={`mode-card${mode === key ? " on" : ""}`}
+              disabled={players.length > m.max}
+              onClick={() => setSetting({ mode: key })}>
+              <div className="mode-name">{m.label}</div>
+              <div className="mode-desc">{m.blurb}</div>
+              <div className="mode-desc" style={{ marginTop: 5 }}>Up to {m.max} players</div>
+            </button>
+          ))}
         </div>
+
+        <hr className="divider"/>
+        {mode === "hints" ? (
+          <div className="setting-row">
+            <span>Hint rounds</span>
+            <div className="seg">
+              {[1, 2, 3].map(n => (
+                <button key={n} className={room.settings?.rounds === n ? "on" : ""}
+                  onClick={() => setSetting({ rounds: n })}>{n}</button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="setting-row">
+            <span>Finish with</span>
+            <div className="seg">
+              <button className={room.settings?.voting !== false ? "on" : ""}
+                onClick={() => setSetting({ voting: true })}>A vote in the app</button>
+              <button className={room.settings?.voting === false ? "on" : ""}
+                onClick={() => setSetting({ voting: false })}>Just the reveal</button>
+            </div>
+          </div>
+        )}
         <div className="setting-row">
           <span>Impostor gets</span>
           <div className="seg">
-            <button className={!room.settings?.blankImpostor?"on":""}
-              onClick={()=>setSetting({blankImpostor:false})}>A wrong word</button>
-            <button className={room.settings?.blankImpostor?"on":""}
-              onClick={()=>setSetting({blankImpostor:true})}>No word</button>
+            <button className={!room.settings?.blankImpostor ? "on" : ""}
+              onClick={() => setSetting({ blankImpostor: false })}>A wrong word</button>
+            <button className={room.settings?.blankImpostor ? "on" : ""}
+              onClick={() => setSetting({ blankImpostor: true })}>No word</button>
           </div>
         </div>
+        <div className="setting-row">
+          <span>Words</span>
+          <div className="seg">
+            <button className={room.settings?.freshWords !== false ? "on" : ""}
+              onClick={() => setSetting({ freshWords: true })}>From the web</button>
+            <button className={room.settings?.freshWords === false ? "on" : ""}
+              onClick={() => setSetting({ freshWords: false })}>Built-in</button>
+          </div>
+        </div>
+
         <hr className="divider"/>
         <button className="btn btn-success btn-full" onClick={startGame}
-          disabled={busy || players.length<3}>
-          🚀 START GAME{players.length<3?` (need ${3-players.length} more)`:""}
+          disabled={busy || players.length < MIN_PLAYERS}>
+          {busy ? <span className="spinner"/> : <>🚀 START GAME{players.length < MIN_PLAYERS ? ` (need ${MIN_PLAYERS - players.length} more)` : ""}</>}
         </button>
       </>) : (
         <div className="text-muted text-center mt-2 pulse">Waiting for host to start…</div>
@@ -670,103 +904,156 @@ export default function App() {
 
   // ─── REVEAL ────────────────────────────────────────────────────────────────
   if (room.phase === "reveal") {
-    const readyCount = Object.keys(room.ready||{}).length;
-    const iAmReady   = Boolean(room.ready?.[playerId]);
+    const silent = mode === "silent";
+    const readyCount = players.reduce((n, p) => n + (readySet.has(p.id) ? 1 : 0), 0);
+    const iAmReady = readySet.has(playerId);
+    const impostors = impostorCount(players.length);
+
     return shell(<>
       <div className="round-badge">YOUR SECRET WORD</div>
 
       <div className="card">
-        <div className={`word-card${amImpostor && !room.words?.impostor ? " impostor":""}`}>
+        <div className={`word-card${amImpostor && !room.words?.impostor ? " impostor" : ""}`}>
           <div className="word-label">
             {amImpostor && !room.words?.impostor ? "YOU ARE THE IMPOSTOR" : "EVERYONE GOT A WORD"}
           </div>
-          <div className="word-value">
-            {amImpostor
-              ? (room.words?.impostor || "— NO WORD —")
-              : room.words?.civilian}
-          </div>
+          <div className={`word-value${silent ? " huge" : ""}`}>{myWord}</div>
         </div>
-        <div className="text-muted text-center mt-2" style={{marginTop:14}}>
+        <div className="text-muted text-center" style={{ marginTop: 14 }}>
           {amImpostor && !room.words?.impostor
             ? "Blend in. Listen to the hints and fake it."
-            : "One player is holding a different word. Don't make it obvious."}
+            : impostors === 1
+              ? "One player is holding a different word. Don't make it obvious."
+              : `${impostors} players are holding a different word. Don't make it obvious.`}
         </div>
       </div>
 
-      <div className="card">
-        <div className="card-title">READY — {readyCount}/{players.length}</div>
-        {iAmReady
-          ? <div className="text-muted text-center pulse">Waiting for everyone else…</div>
-          : <button className="btn btn-primary btn-full" onClick={markReady} disabled={busy}>
-              {busy ? <span className="spinner"/> : "✅ GOT IT"}
-            </button>}
-      </div>
+      {silent ? (
+        <div className="card">
+          <div className="card-title">TALK IT OUT</div>
+          <div className="text-muted text-center">
+            Nothing to type. Go round the group saying one word that describes yours,
+            then the host opens the vote.
+          </div>
+          {isHost && (
+            <button className="btn btn-primary btn-full" style={{ marginTop: 16 }} disabled={busy}
+              onClick={() => hostSetPhase("reveal", "discuss", "💬 Hints out loud — go!")}>
+              {busy ? <span className="spinner"/> : "EVERYONE'S READ IT →"}
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="card">
+          <div className="card-title">READY — {readyCount}/{players.length}</div>
+          <div className="progress">
+            <div className="progress-fill" style={{ width: `${players.length ? (readyCount / players.length) * 100 : 0}%` }}/>
+          </div>
+          <div style={{ marginTop: 16 }}>
+            {iAmReady
+              ? <div className="text-muted text-center pulse">Waiting for everyone else…</div>
+              : <button className="btn btn-primary btn-full" onClick={markReady} disabled={busy}>
+                  {busy ? <span className="spinner"/> : "✅ GOT IT"}
+                </button>}
+          </div>
+        </div>
+      )}
 
       <button className="btn btn-ghost btn-sm" onClick={leaveRoom}>← Leave Room</button>
     </>);
   }
 
+  // ─── DISCUSS (talk-it-out only) ────────────────────────────────────────────
+  if (room.phase === "discuss") return shell(<>
+    <div className="round-badge">HINTS OUT LOUD</div>
+
+    <div className="card">
+      <div className="word-card">
+        <div className="word-label">YOUR WORD</div>
+        <div className="word-value huge">{myWord}</div>
+      </div>
+    </div>
+
+    <div className="card">
+      <div className="card-title">{players.length} PLAYERS</div>
+      <div className="text-muted text-center">
+        Go round the group. One word each, out loud. When you've all had a turn,
+        the host opens the vote.
+      </div>
+      {isHost && (
+        <button className="btn btn-primary btn-full" style={{ marginTop: 16 }} disabled={busy}
+          onClick={() => hostSetPhase("discuss", room.settings?.voting === false ? "over" : "vote",
+            room.settings?.voting === false ? "🎭 Host revealed the answer" : "🗳️ Voting is open!")}>
+          {busy ? <span className="spinner"/> : room.settings?.voting === false ? "REVEAL THE ANSWER →" : "OPEN THE VOTE →"}
+        </button>
+      )}
+      {!isHost && <div className="text-muted text-center mt-2 pulse">Waiting for the host…</div>}
+    </div>
+
+    <button className="btn btn-ghost btn-sm" onClick={leaveRoom}>← Leave Room</button>
+  </>);
+
   // ─── HINT ROUNDS ───────────────────────────────────────────────────────────
   if (room.phase === "hint") {
-    const submitted = Object.keys(roundHints).length;
+    const submitted = players.reduce((n, p) => n + (roundHints[p.id] ? 1 : 0), 0);
     return shell(<>
       <div className="round-badge">ROUND {room.round} OF {room.totalRounds}</div>
 
       {room.round > 1 && (
         <div className="card">
           <div className="card-title">EARLIER HINTS</div>
-          {Array.from({length:room.round-1},(_,i)=>i+1).map(r=>(
-            <div key={r} style={{marginBottom:10}}>
-              <div className="text-muted" style={{fontSize:".7rem",letterSpacing:".14em",marginBottom:4}}>ROUND {r}</div>
-              {players.map(p=>(
-                <div key={p.id} className="hint-row">
-                  <span className="hint-author">{p.avatar} {p.name}</span>
-                  <span className="hint-text">{room.hints?.[r]?.[p.id] || "—"}</span>
-                </div>
-              ))}
-            </div>
-          ))}
+          <div className="scroll-list">{hintTable(room.round - 1)}</div>
         </div>
       )}
 
       <div className="card">
         <div className="card-title">YOUR WORD</div>
-        <div className="word-value text-center" style={{fontSize:"1.3rem"}}>
-          {amImpostor ? (room.words?.impostor || "— NO WORD —") : room.words?.civilian}
-        </div>
+        <div className="word-value text-center" style={{ fontSize: "1.3rem" }}>{myWord}</div>
       </div>
 
       <div className="card">
         <div className="card-title">YOUR HINT — {submitted}/{players.length} IN</div>
-        {iHinted ? (<>
-          <div className="hint-row">
-            <span className="hint-author">You said</span>
-            <span className="hint-text">{roundHints[playerId]}</span>
-          </div>
-          <div className="text-muted text-center mt-2 pulse">Waiting for the others…</div>
-        </>) : (
-          <div className="stack">
-            <input className="input" placeholder="One word (or up to three)…" value={hintText}
-              onChange={e=>setHintText(e.target.value)} maxLength={40}
-              onKeyDown={e=>e.key==="Enter"&&submitHint()}/>
-            <button className="btn btn-primary btn-full" onClick={submitHint} disabled={busy}>
-              {busy ? <span className="spinner"/> : "SUBMIT HINT"}
-            </button>
-            <div className="text-muted text-center">
-              Describe your word without saying it.
+        <div className="progress">
+          <div className="progress-fill" style={{ width: `${players.length ? (submitted / players.length) * 100 : 0}%` }}/>
+        </div>
+
+        <div style={{ marginTop: 16 }}>
+          {iHinted ? (<>
+            <div className="hint-row">
+              <span className="hint-author">You said</span>
+              <span className="hint-text">{roundHints[playerId]}</span>
             </div>
-          </div>
-        )}
+            <div className="text-muted text-center mt-2 pulse">Waiting for the others…</div>
+          </>) : (
+            <div className="stack">
+              <input className="input" placeholder="One word (or up to three)…" value={hintText}
+                onChange={e => setHintText(e.target.value)} maxLength={40}
+                onKeyDown={e => e.key === "Enter" && submitHint()}/>
+              <button className="btn btn-primary btn-full" onClick={submitHint} disabled={busy}>
+                {busy ? <span className="spinner"/> : "SUBMIT HINT"}
+              </button>
+              <div className="text-muted text-center">Describe your word without saying it.</div>
+            </div>
+          )}
+        </div>
 
         <hr className="divider"/>
-        {players.map(p=>(
-          <div key={p.id} className="hint-row">
-            <span className="hint-author">{p.avatar} {p.name}</span>
-            <span className={roundHints[p.id]?"hint-text":"hint-text hint-pending"}>
-              {roundHints[p.id] ? (iHinted ? roundHints[p.id] : "✔ submitted") : "thinking…"}
-            </span>
-          </div>
-        ))}
+        <div className="scroll-list">
+          {players.map(p => (
+            <div key={p.id} className="hint-row">
+              <span className="hint-author">{p.avatar} {p.name}</span>
+              <span className={roundHints[p.id] ? "hint-text" : "hint-text hint-pending"}>
+                {roundHints[p.id] ? (iHinted ? roundHints[p.id] : "✔ submitted") : "thinking…"}
+              </span>
+            </div>
+          ))}
+        </div>
+
+        {isHost && submitted < players.length && (
+          <button className="btn btn-ghost btn-sm btn-full" style={{ marginTop: 14 }}
+            onClick={hostForceVote} disabled={busy}>
+            Skip the stragglers → open the vote
+          </button>
+        )}
       </div>
 
       <button className="btn btn-ghost btn-sm" onClick={leaveRoom}>← Leave Room</button>
@@ -775,39 +1062,55 @@ export default function App() {
 
   // ─── VOTE ──────────────────────────────────────────────────────────────────
   if (room.phase === "vote") {
-    const voted = Object.keys(room.votes||{}).length;
+    const voted = players.reduce((n, p) => n + (votes[p.id] ? 1 : 0), 0);
+    const needle = voteFilter.trim().toLowerCase();
+    const options = players
+      .filter(p => p.id !== playerId)
+      .filter(p => !needle || p.name.toLowerCase().includes(needle));
+
     return shell(<>
       <div className="round-badge">WHO IS THE IMPOSTOR?</div>
 
-      <div className="card">
-        <div className="card-title">ALL HINTS</div>
-        {Array.from({length:room.totalRounds},(_,i)=>i+1).map(r=>(
-          <div key={r} style={{marginBottom:10}}>
-            <div className="text-muted" style={{fontSize:".7rem",letterSpacing:".14em",marginBottom:4}}>ROUND {r}</div>
-            {players.map(p=>(
-              <div key={p.id} className="hint-row">
-                <span className="hint-author">{p.avatar} {p.name}</span>
-                <span className="hint-text">{room.hints?.[r]?.[p.id] || "—"}</span>
-              </div>
-            ))}
-          </div>
-        ))}
-      </div>
+      {mode === "hints" && (
+        <div className="card">
+          <div className="card-title">ALL HINTS</div>
+          <div className="scroll-list">{hintTable(room.totalRounds || 1)}</div>
+        </div>
+      )}
 
       <div className="card">
         <div className="card-title">YOUR VOTE — {voted}/{players.length} IN</div>
-        <div className="stack">
-          {players.filter(p=>p.id!==playerId).map(p=>(
+        <div className="progress">
+          <div className="progress-fill" style={{ width: `${players.length ? (voted / players.length) * 100 : 0}%` }}/>
+        </div>
+
+        {/* Scanning 99 names for the one you want is hopeless without this. */}
+        {players.length > 12 && (
+          <input className="input" style={{ marginTop: 14 }} placeholder="Find a player…"
+            value={voteFilter} onChange={e => setVoteFilter(e.target.value)}/>
+        )}
+
+        <div className="stack scroll-list" style={{ marginTop: 14 }}>
+          {options.map(p => (
             <button key={p.id}
-              className={`vote-option${myVote===p.id?" selected":""}`}
-              onClick={()=>castVote(p.id)} disabled={busy || Boolean(myVote)}>
+              className={`vote-option${myVote === p.id ? " selected" : ""}`}
+              onClick={() => castVote(p.id)} disabled={busy || Boolean(myVote)}>
               <span>{p.avatar}</span>
               <span>{p.name}</span>
-              {myVote===p.id && <span className="vote-count">your vote</span>}
+              {myVote === p.id && <span className="vote-count">your vote</span>}
             </button>
           ))}
+          {!options.length && <div className="text-muted text-center">Nobody by that name.</div>}
         </div>
+
         {myVote && <div className="text-muted text-center mt-2 pulse">Waiting for the others…</div>}
+
+        {isHost && voted < players.length && voted > 0 && (
+          <button className="btn btn-ghost btn-sm btn-full" style={{ marginTop: 14 }}
+            onClick={hostCloseVote} disabled={busy}>
+            Close voting now ({voted} in)
+          </button>
+        )}
       </div>
 
       <button className="btn btn-ghost btn-sm" onClick={leaveRoom}>← Leave Room</button>
@@ -816,11 +1119,11 @@ export default function App() {
 
   // ─── IMPOSTOR'S LAST GUESS ─────────────────────────────────────────────────
   if (room.phase === "guess") {
-    const caught = players.find(p=>p.id===room.ejected);
+    const caught = players.find(p => p.id === room.ejected);
     return shell(<>
       <div className="round-badge">CAUGHT!</div>
       <div className="card">
-        <div className="text-center" style={{fontSize:"1.05rem",marginBottom:8}}>
+        <div className="text-center" style={{ fontSize: "1.05rem", marginBottom: 8 }}>
           {caught?.avatar} <strong>{caught?.name}</strong> was the impostor.
         </div>
         <div className="text-muted text-center">
@@ -833,16 +1136,14 @@ export default function App() {
           <div className="stack">
             <div className="card-title">WHAT WAS THE REAL WORD?</div>
             <input className="input" placeholder="Your guess…" value={guessText}
-              onChange={e=>setGuessText(e.target.value)} maxLength={40}
-              onKeyDown={e=>e.key==="Enter"&&submitGuess()}/>
+              onChange={e => setGuessText(e.target.value)} maxLength={40}
+              onKeyDown={e => e.key === "Enter" && submitGuess()}/>
             <button className="btn btn-primary btn-full" onClick={submitGuess} disabled={busy}>
               {busy ? <span className="spinner"/> : "🎯 LOCK IT IN"}
             </button>
           </div>
         ) : (
-          <div className="text-muted text-center pulse">
-            {caught?.name} is guessing the word…
-          </div>
+          <div className="text-muted text-center pulse">{caught?.name} is guessing the word…</div>
         )}
       </div>
     </>);
@@ -850,12 +1151,17 @@ export default function App() {
 
   // ─── OVER ──────────────────────────────────────────────────────────────────
   if (room.phase === "over") {
-    const crewWon = room.winner === "crew";
+    // No winner at all when the room chose to skip the in-app vote — they
+    // argued it out in the room and just want the answer.
+    const verdict = room.winner === "crew"
+      ? { text: "CREW WINS", color: "var(--green)" }
+      : room.winner === "impostor"
+        ? { text: "IMPOSTOR WINS", color: "var(--red)" }
+        : { text: "THE REVEAL", color: "var(--yellow)" };
+
     return shell(<>
-      <div className={`victory ${crewWon?"victory-crewmate":"victory-impostor"}`} style={{textAlign:"center"}}>
-        <div className="victory-title" style={{fontSize:"1.6rem",fontWeight:900,fontFamily:"Orbitron,monospace"}}>
-          {crewWon ? "CREW WINS" : "IMPOSTOR WINS"}
-        </div>
+      <div style={{ textAlign: "center" }}>
+        <div className="victory-title" style={{ color: verdict.color }}>{verdict.text}</div>
       </div>
 
       <div className="card">
@@ -866,42 +1172,36 @@ export default function App() {
           <span>{room.words?.impostor || "— no word —"}</span>
         </div>
         {room.guess && (
-          <div className="reveal-line">
-            <span className="text-muted">GUESSED</span><span>{room.guess}</span>
-          </div>
+          <div className="reveal-line"><span className="text-muted">GUESSED</span><span>{room.guess}</span></div>
         )}
       </div>
 
       <div className="card">
         <div className="card-title">WHO WAS WHO</div>
-        {players.map(p=>(
-          <div key={p.id} className="reveal-line">
-            <span>{p.avatar}</span>
-            <span style={{flex:1}}>{p.name}</span>
-            <span className={room.roles?.[p.id]==="impostor"?"tag-imp":"tag-crew"}>
-              {room.roles?.[p.id]==="impostor"?"IMPOSTOR":"CREW"}
-            </span>
-          </div>
-        ))}
+        <div className="scroll-list">
+          {players.map(p => (
+            <div key={p.id} className="reveal-line">
+              <span>{p.avatar}</span>
+              <span style={{ flex: 1 }}>{p.name}</span>
+              <span className={room.roles?.[p.id] === "impostor" ? "tag-imp" : "tag-crew"}>
+                {room.roles?.[p.id] === "impostor" ? "IMPOSTOR" : "CREW"}
+              </span>
+            </div>
+          ))}
+        </div>
       </div>
 
-      <div className="card">
-        <div className="card-title">ALL HINTS</div>
-        {Array.from({length:room.totalRounds||1},(_,i)=>i+1).map(r=>(
-          <div key={r} style={{marginBottom:10}}>
-            <div className="text-muted" style={{fontSize:".7rem",letterSpacing:".14em",marginBottom:4}}>ROUND {r}</div>
-            {players.map(p=>(
-              <div key={p.id} className="hint-row">
-                <span className="hint-author">{p.avatar} {p.name}</span>
-                <span className="hint-text">{room.hints?.[r]?.[p.id] || "—"}</span>
-              </div>
-            ))}
-          </div>
-        ))}
-      </div>
+      {mode === "hints" && (
+        <div className="card">
+          <div className="card-title">ALL HINTS</div>
+          <div className="scroll-list">{hintTable(room.totalRounds || 1)}</div>
+        </div>
+      )}
 
       {isHost
-        ? <button className="btn btn-success btn-full" onClick={playAgain} disabled={busy}>🔄 PLAY AGAIN</button>
+        ? <button className="btn btn-success btn-full" onClick={playAgain} disabled={busy}>
+            {busy ? <span className="spinner"/> : "🔄 PLAY AGAIN"}
+          </button>
         : <div className="text-muted text-center pulse">Waiting for the host to restart…</div>}
       <button className="btn btn-ghost btn-sm" onClick={leaveRoom}>← Leave Room</button>
     </>);
