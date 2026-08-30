@@ -46,6 +46,32 @@ lookup can never block a round. The host can also switch to **Built-in list** in
 the lobby to skip the network entirely. Recent words are remembered per room so
 you don't see the same one twice in an evening.
 
+## Installing it like an app
+
+It's a PWA, so it goes on a phone's home screen with no app store involved — no
+review, no developer account, no fees.
+
+- **Android / Chrome / Edge** — an "Install" bar appears on the start screen.
+- **iPhone / Safari** — Share → *Add to Home Screen*. iOS has no programmatic
+  install, so the app just points at the button.
+
+Installed, it launches fullscreen with its own icon and no browser chrome. A
+service worker (`public/sw.js`) caches the app shell so it starts instantly.
+
+It is deliberately **not** offline-first — it's a multiplayer game, so without
+Supabase there is no room to join, and faking offline support would only hide
+the real problem. The worker follows two rules:
+
+1. **Cross-origin requests are never intercepted.** Supabase and Datamuse always
+   go to the network; a cached API response would be a stale game.
+2. **The HTML document is network-first.** Vite fingerprints its assets, so a
+   stale `index.html` would reference bundles that no longer exist and the app
+   would boot to a white screen. Fresh HTML always wins; the cached copy only
+   covers being offline.
+
+A new deploy therefore lands on the next load, with no cache-busting dance. If
+you ever change the caching strategy itself, bump `VERSION` in `public/sw.js`.
+
 ## Setup
 
 1. **Create a Supabase project**, then open the SQL editor and run
@@ -117,6 +143,20 @@ src/
   derive.js     rows -> roster, hints, votes, tally, phase transitions (pure)
   words.js      word-pair lookup with fallback (pure)
   supabase.js   client, error reporting, room + event helpers
+  pwa.js        service worker registration, install prompt
+public/
+  manifest.webmanifest
+  sw.js         app-shell caching
+  icons/        home screen icons (including a maskable one)
 supabase/
   schema.sql    tables, grants, RLS, realtime — run this first
 ```
+
+## A note before you put this in a store
+
+The name *Impostor*, the word *crewmate*, and the space theme sit close to
+**Among Us**. The underlying mechanic is fine — social deduction word games like
+Spyfall and The Chameleon are not protectable — but the name and look are a
+trademark risk if you charge for this or list it on an app store, and stores act
+on takedown requests. Renaming and dropping the space theme is an hour's work
+now versus a delisting later.

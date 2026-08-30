@@ -1,0 +1,17 @@
+{
+  "name": "Impostor — the word game",
+  "short_name": "Impostor",
+  "description": "Everyone gets the same secret word, except the impostor. Give hints, spot the faker, vote them out.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#080A14",
+  "theme_color": "#080A14",
+  "categories": ["games", "entertainment", "social"],
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

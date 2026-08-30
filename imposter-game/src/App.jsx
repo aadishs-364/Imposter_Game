@@ -9,6 +9,7 @@ import {
   impostorCount, rosterFrom, seatIndex, readyFrom, hintsFrom, votesFrom,
   tallyVotes, applyVerdict, nextAdvance,
 } from "./derive.js";
+import { useInstallPrompt } from "./pwa.js";
 
 // ─── Styles ─────────────────────────────────────────────────────────────────
 const CSS = `
@@ -194,6 +195,18 @@ const CSS = `
   .progress { background:var(--border); border-radius:4px; height:6px; overflow:hidden; margin-top:10px; }
   .progress-fill { background:linear-gradient(90deg,var(--blue),var(--purple)); height:100%; transition:width .4s; }
 
+  .install-bar {
+    display:flex; align-items:center; gap:12px; width:100%; max-width:420px;
+    padding:12px 14px; border-radius:10px; font-size:.8rem;
+    background:var(--surface); border:1px solid var(--border);
+  }
+  .install-bar .grow { flex:1; line-height:1.45; }
+  .install-x {
+    background:none; border:none; color:var(--muted); cursor:pointer;
+    font-size:1.1rem; line-height:1; padding:4px 6px; flex:0 0 auto;
+  }
+  .install-x:hover { color:var(--text); }
+
   .reveal-line { display:flex; gap:8px; align-items:center; padding:7px 0; font-size:.88rem; }
   .tag-imp  { color:var(--red); font-weight:700; }
   .tag-crew { color:var(--green); font-weight:700; }
@@ -285,6 +298,7 @@ export default function App() {
   const [hintText,   setHintText]      = useState("");
   const [guessText,  setGuessText]     = useState("");
   const [voteFilter, setVoteFilter]    = useState("");
+  const install = useInstallPrompt();
 
   const roomRef      = useRef(null);
   const eventsRef    = useRef(new Map());   // row id -> row
@@ -775,6 +789,24 @@ export default function App() {
             </div>
           </div>
         </div>
+
+        {/* Only offered on the way in — never on top of a game in progress. */}
+        {install.mode === "prompt" && (
+          <div className="install-bar">
+            <span className="grow">Add Impostor to your home screen for one-tap games.</span>
+            <button className="btn btn-primary btn-sm" onClick={install.promptInstall}>Install</button>
+            <button className="install-x" onClick={install.dismiss} aria-label="Dismiss">×</button>
+          </div>
+        )}
+        {install.mode === "ios" && (
+          <div className="install-bar">
+            <span className="grow">
+              Add to your home screen: tap <strong>Share</strong> below, then
+              <strong> Add to Home Screen</strong>.
+            </span>
+            <button className="install-x" onClick={install.dismiss} aria-label="Dismiss">×</button>
+          </div>
+        )}
 
         <div className="text-muted text-center" style={{ maxWidth: 340 }}>
           {MIN_PLAYERS}–{MODES.silent.max} players · Everyone gets a word — the impostor's is
